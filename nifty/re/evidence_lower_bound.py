@@ -986,7 +986,7 @@ def estimate_evidence_lower_bound(
                     raise ValueError(
                         "Gauss-Radau quadrature failed because an endpoint is "
                         "too close to the Lanczos spectrum. If the data-space "
-                        "operator has a null space, use trace_log_space='auto'."
+                        "operator has a null space, use trace_log_space='signal'."
                     )
                 tail_lo, tail_hi = lo, hi
                 if analytic_prior_term:

@@ -520,8 +520,17 @@ def test_elbo_slq_jit_matches_eager():
     )
 
 
-@pmp("radau_hi", [jnp.nan, 1.0])
-def test_elbo_rejects_nonfinite_lower_radau_result(monkeypatch, radau_hi):
+@pmp(
+    "radau_lo, radau_hi, inv_radau_lo, analytic",
+    [
+        (jnp.nan, jnp.nan, 0.0, False),
+        (jnp.nan, 1.0, 0.0, False),
+        (0.5, 1.0, jnp.nan, True),
+    ],
+)
+def test_elbo_rejects_nonfinite_lower_radau_result(
+    monkeypatch, radau_lo, radau_hi, inv_radau_lo, analytic
+):
     likelihood, samples = _make_linear_likelihood_and_samples(np.diag([2.0, 1.0]))
     elbo_module = importlib.import_module("nifty.re.evidence_lower_bound")
 
@@ -529,8 +538,11 @@ def test_elbo_rejects_nonfinite_lower_radau_result(monkeypatch, radau_hi):
         return {
             "estimate": jnp.asarray(0.0),
             "stochastic_se": jnp.asarray(1.0),
-            "radau_lo": jnp.asarray(jnp.nan),
+            "radau_lo": jnp.asarray(radau_lo),
             "radau_hi": jnp.asarray(radau_hi),
+            "extra_inv_estimate": jnp.asarray(0.0),
+            "extra_inv_se": jnp.asarray(0.0),
+            "extra_inv_radau_lo": jnp.asarray(inv_radau_lo),
         }
 
     monkeypatch.setattr(elbo_module, "_slq_gauss_radau", nonfinite_radau)
@@ -545,6 +557,7 @@ def test_elbo_rejects_nonfinite_lower_radau_result(monkeypatch, radau_hi):
             slq_num_samples=2,
             slq_key=0,
             use_radau_as_bound=True,
+            analytic_prior_term=analytic,
             metric_jit=False,
             output_directory=None,
             verbose=False,
