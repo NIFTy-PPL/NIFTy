@@ -31,6 +31,18 @@ Change categories:
     point. Before, the softmax normalization was summed over all data points
     and leaves, which coupled them, such that the metric and its square root
     were wrong for more than one data point (#469).
+  - With `use_radau_as_bound=True`, the SLQ `lower_error` no longer contains a
+    Radau term for the trace-log, and the new `upper_error`, half the gap
+    between the Gauss and the lower-endpoint Radau estimate of the remaining
+    trace-log, widens `elbo_up`. For log and log1p, Gauss quadrature
+    over-estimates the trace-log and thus already biases the ELBO low; before,
+    the upper-endpoint Radau term widened that side instead. With
+    `analytic_prior_term=True`, Gauss under-estimates the trace of the inverse
+    covariance, so `lower_error` now includes half the gap to its
+    lower-endpoint Radau estimate. A non-finite upper-endpoint Radau estimate
+    no longer raises, and in signal space the lower endpoint sits just below 1
+    so that a multiple eigenvalue 1 no longer makes the quadrature fail (in
+    float64; in float32 the step rounds away).
 - Breaking changes
   - Change saved ELBO eigensystem filenames from
     `{prefix}_eigenvalues.npy` and `{prefix}_eigenvectors.npy` to

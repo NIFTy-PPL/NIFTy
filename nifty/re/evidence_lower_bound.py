@@ -601,14 +601,24 @@ def estimate_evidence_lower_bound(
         (excluding A, f, order, num_samples, key, n, deflate_eigvecs, lam_min,
         lam_max, extra_fns, and compute_radau).
     use_radau_as_bound : bool
-        If True, compute two-endpoint Radau diagnostics and use the upper Radau
-        estimate on the *remaining* trace-log to build a more conservative
-        `lower_error`. At least one exact eigenvalue is required to provide an
-        upper spectral endpoint. The result is not guaranteed to be a rigorous
-        bound for arbitrary `f` (including log/log1p) unless the corresponding
-        conditions for Gauss–Radau bounds are met. Default is False, in which
-        case `lower_error` is zero for SLQ. The SLQ standard error enters
-        `elbo_se` either way.
+        If True, compute two-endpoint Gauss–Radau diagnostics for the
+        *remaining* trace-log and report `upper_error`, which widens `elbo_up`.
+        For f = log and f = log1p, the Gauss rule over-estimates each probe's
+        quadratic form and Radau with the lower endpoint under-estimates it
+        (Golub–Meurant), so the Gauss SLQ estimate already makes the ELBO
+        conservative and only the upper side needs a deterministic envelope.
+        With `analytic_prior_term=True`, the trace of the inverse goes the
+        other way (Gauss under-, Radau over-estimates), so half that gap is
+        added to `lower_error`.
+        These per-probe bounds are rigorous in exact arithmetic, given that
+        the spectrum of the deflated operator lies within the endpoints. The
+        lower endpoint is just below 1 in signal space (1 - 1e-8, which
+        needs float64) and 0 in data space
+        (a data-space null space makes the quadrature fail); the upper one
+        is the smallest computed eigenvalue and is valid only if the
+        eigensolver found the true leading eigenvalues. Lanczos without
+        reorthogonalization does not give strict bounds. At least one exact
+        eigenvalue is required. Default is False. The SLQ standard error enters `elbo_se` either way.
     slq_jit : bool
         If True, JIT-compile the SLQ computation. This closes over `A`, `f`,
         `order`, and `num_samples` so they are treated as static. Compilation
@@ -671,14 +681,19 @@ def estimate_evidence_lower_bound(
           than the sum of both errors, as the two are anti-correlated). It is
           zero without an SLQ remainder. Use `elbo_se` to propagate errors
           into Bayes factors.
-        - `elbo_up`: `elbo_mean + elbo_se`.
+        - `elbo_up`: `elbo_mean + elbo_se + upper_error`.
         - `elbo_lw`: `elbo_mean - elbo_se - lower_error`.
         - `lower_error`: deterministic correction towards lower values. For
           `trace_log_method="eigsh"` this is the legacy lower-bound term
           based on the smallest computed eigenvalue. For
-          `trace_log_method="slq"` it is zero, or the Radau term if
-          `use_radau_as_bound=True`; the SLQ standard errors are part of
-          `elbo_se`.
+          `trace_log_method="slq"` it is zero; with `use_radau_as_bound=True`
+          and `analytic_prior_term=True` it is half the gap between the
+          lower-endpoint Radau and the Gauss estimate of the trace of the
+          inverse. The SLQ standard errors are part of `elbo_se`.
+        - `upper_error`: half the gap between the Gauss and the lower-endpoint
+          Radau estimates of the remaining trace-log. It bounds the quadrature
+          error of that remainder only, not its stochastic (Hutchinson) error.
+          Zero unless `use_radau_as_bound=True`.
         - `sample_quality`: mean of `r^T Lambda r / N` over the sample
           residuals `r`, with the metric `Lambda` at `samples.pos` and `N`
           the number of sampled (not point-estimated) dofs. It is 1 in expectation for exact samples of
@@ -877,6 +892,7 @@ def estimate_evidence_lower_bound(
     # Return a list of ELBO samples and a summary of the ELBO statistics
     log_eigenvalues = log_np(eigenvalues)
     tr_log_lat_cov_lower = 0.0
+    tr_log_lat_cov_upper = 0.0
     exact_log = np.sum(log_eigenvalues)
     slq_remainder = 0.0
     slq_remainder_se = 0.0
@@ -888,6 +904,7 @@ def estimate_evidence_lower_bound(
     trace_inv_exact = 0.0
     trace_inv_remainder = 0.0
     trace_inv_remainder_se = 0.0
+    trace_inv_radau_gap = 0.0
     trace_inv_const = float(metric_size - n_relevant_dofs)
     prior_mean_sq = 0.0
 
@@ -962,7 +979,9 @@ def estimate_evidence_lower_bound(
                 )
             radau_kwargs = {}
             if use_radau_as_bound:
-                lam_min = float(eigenvalue_shift)
+                # Any endpoint <= λ_min keeps the bound; stepping just below 1
+                # avoids a Ritz value landing on a multiple eigenvalue 1.
+                lam_min = float(eigenvalue_shift) * (1.0 - 1e-8)
                 lam_max = float(np.min(eigenvalues)) if eigenvalues.size else np.nan
                 if not np.isfinite(lam_max):
                     raise ValueError(
@@ -1020,13 +1039,28 @@ def estimate_evidence_lower_bound(
             if use_radau_as_bound:
                 lo = float(np.asarray(slq_out["radau_lo"]))
                 hi = float(np.asarray(slq_out["radau_hi"]))
-                if not np.isfinite(lo) or not np.isfinite(hi):
+                # Only the lower endpoint feeds a bound; a NaN upper one stays a
+                # diagnostic, e.g. when eigsh stops inside a repeated eigenvalue.
+                inv_lo = (
+                    float(np.asarray(slq_out["extra_inv_radau_lo"]))
+                    if analytic_prior_term
+                    else 0.0
+                )
+                if not (np.isfinite(lo) and np.isfinite(inv_lo)):
+                    hint = (
+                        " If the data-space operator has a null space, use "
+                        "trace_log_space='signal'."
+                        if use_data_space
+                        else ""
+                    )
                     raise ValueError(
                         "Gauss-Radau quadrature failed because an endpoint is "
-                        "too close to the Lanczos spectrum."
+                        "too close to the Lanczos spectrum." + hint
                     )
-                tail_lo = min(lo, hi)
-                tail_hi = max(lo, hi)
+                tail_lo, tail_hi = lo, hi
+                if analytic_prior_term:
+                    # For 1/x, Gauss under- and Radau(λ_min) over-estimates.
+                    trace_inv_radau_gap = max(0.0, inv_lo - centered_inv_remainder)
             if verbose:
                 logger.info(
                     f"\nTrace-log exact contribution: {exact_log:.4e}; "
@@ -1034,20 +1068,23 @@ def estimate_evidence_lower_bound(
                     f"(SE {slq_remainder_se:.2e})."
                 )
         tr_log_lat_cov = -0.5 * (exact_log + slq_remainder)
-        if use_radau_as_bound and tail_hi is not None:
-            tr_log_lat_cov_lower = 0.5 * max(0.0, tail_hi - slq_remainder)
+        # Gauss over-estimates zᵀlog(A)z (ELBO side is conservative); Radau(λ_min)
+        # under-estimates it, which bounds how much higher the ELBO can be.
+        if tail_lo is not None:
+            tr_log_lat_cov_upper = 0.5 * max(0.0, slq_remainder - tail_lo)
     trace_inv_total = 0.0
     prior_term = 0.0
     if analytic_prior_term:
         trace_inv_total = trace_inv_exact + trace_inv_remainder + trace_inv_const
         prior_term = 0.5 * (trace_inv_total + prior_mean_sq)
+        tr_log_lat_cov_lower += 0.5 * trace_inv_radau_gap
     posterior_contribution = tr_log_lat_cov + 0.5 * n_sampled_dofs
     sample_energy = likelihood if analytic_prior_term else hamiltonian
     elbo_samples = np.array(
         list(posterior_contribution - sample_energy(s) - prior_term for s in samples)
     )
 
-    stats = {"lower_error": tr_log_lat_cov_lower}
+    stats = {"lower_error": tr_log_lat_cov_lower, "upper_error": tr_log_lat_cov_upper}
     if analytic_prior_term:
         stats.update(
             {
@@ -1084,7 +1121,7 @@ def estimate_evidence_lower_bound(
     mc_se = np.std(mc_draws, ddof=1) / np.sqrt(len(mc_draws))
     elbo_se = np.sqrt(mc_se**2 + slq_elbo_se**2)
     stats["slq_se"] = slq_elbo_se
-    elbo_up = elbo_mean + elbo_se
+    elbo_up = elbo_mean + elbo_se + stats["upper_error"]
     elbo_lw = elbo_mean - elbo_se - stats["lower_error"]
     stats["elbo_lw"], stats["elbo_mean"], stats["elbo_up"] = (
         elbo_lw,

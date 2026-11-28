@@ -511,6 +511,7 @@ def test_elbo_radau_clamps_rounded_exact_endpoint(monkeypatch):
     )
 
     assert np.isfinite(stats["lower_error"])
+    assert np.isfinite(stats["upper_error"])
     assert_allclose(stats["trace_log_exact"], 0.0, atol=2e-12)
 
 
@@ -541,7 +542,17 @@ def test_elbo_slq_jit_matches_eager():
     )
 
 
-def test_elbo_rejects_nonfinite_radau_result(monkeypatch):
+@pmp(
+    "radau_lo, radau_hi, inv_radau_lo, analytic",
+    [
+        (jnp.nan, jnp.nan, 0.0, False),
+        (jnp.nan, 1.0, 0.0, False),
+        (0.5, 1.0, jnp.nan, True),
+    ],
+)
+def test_elbo_rejects_nonfinite_lower_radau_result(
+    monkeypatch, radau_lo, radau_hi, inv_radau_lo, analytic
+):
     likelihood, samples = _make_linear_likelihood_and_samples(np.diag([2.0, 1.0]))
     elbo_module = importlib.import_module("nifty.re.evidence_lower_bound")
 
@@ -549,8 +560,11 @@ def test_elbo_rejects_nonfinite_radau_result(monkeypatch):
         return {
             "estimate": jnp.asarray(0.0),
             "stochastic_se": jnp.asarray(1.0),
-            "radau_lo": jnp.asarray(jnp.nan),
-            "radau_hi": jnp.asarray(jnp.nan),
+            "radau_lo": jnp.asarray(radau_lo),
+            "radau_hi": jnp.asarray(radau_hi),
+            "extra_inv_estimate": jnp.asarray(0.0),
+            "extra_inv_se": jnp.asarray(0.0),
+            "extra_inv_radau_lo": jnp.asarray(inv_radau_lo),
         }
 
     monkeypatch.setattr(elbo_module, "_slq_gauss_radau", nonfinite_radau)
@@ -565,10 +579,43 @@ def test_elbo_rejects_nonfinite_radau_result(monkeypatch):
             slq_num_samples=2,
             slq_key=0,
             use_radau_as_bound=True,
+            analytic_prior_term=analytic,
             metric_jit=False,
             output_directory=None,
             verbose=False,
         )
+
+
+def test_elbo_radau_tolerates_nonfinite_upper_endpoint(monkeypatch):
+    likelihood, samples = _make_linear_likelihood_and_samples(np.diag([2.0, 1.0]))
+    elbo_module = importlib.import_module("nifty.re.evidence_lower_bound")
+
+    def upper_nan_radau(*args, **kwargs):
+        return {
+            "estimate": jnp.asarray(1.0),
+            "stochastic_se": jnp.asarray(0.0),
+            "radau_lo": jnp.asarray(0.5),
+            "radau_hi": jnp.asarray(jnp.nan),
+        }
+
+    monkeypatch.setattr(elbo_module, "_slq_gauss_radau", upper_nan_radau)
+    _, stats = jft.estimate_evidence_lower_bound(
+        likelihood,
+        samples,
+        1,
+        trace_log_method="slq",
+        trace_log_space="signal",
+        slq_order=2,
+        slq_num_samples=2,
+        slq_key=0,
+        use_radau_as_bound=True,
+        metric_jit=False,
+        output_directory=None,
+        verbose=False,
+    )
+
+    assert_allclose(stats["upper_error"], 0.25)
+    assert np.isfinite(stats["elbo_up"])
 
 
 def test_elbo_trace_log_slq_vs_exact_lognormal():
@@ -796,6 +843,98 @@ def test_elbo_radau_statistics_are_opt_in():
     assert "trace_log_tail_hi" not in default_stats
     assert "trace_log_tail_lo" in radau_stats
     assert "trace_log_tail_hi" in radau_stats
+
+
+def test_elbo_radau_widens_only_the_upper_side():
+    # Rademacher probes on a diagonal metric see the exact remainder trace.
+    response = np.diag([3.0, 2.0, 1.5, 1.0, 0.5, 0.25])
+    likelihood, samples = _make_linear_likelihood_and_samples(response)
+    kwargs = dict(
+        n_eigenvalues=1,
+        trace_log_method="slq",
+        trace_log_space="signal",
+        slq_order=2,
+        slq_num_samples=3,
+        slq_key=0,
+        metric_jit=False,
+        output_directory=None,
+        verbose=False,
+    )
+
+    _, plain = jft.estimate_evidence_lower_bound(likelihood, samples, **kwargs)
+    _, radau = jft.estimate_evidence_lower_bound(
+        likelihood, samples, use_radau_as_bound=True, **kwargs
+    )
+
+    exact_remainder = np.sum(np.log1p(np.diag(response)[1:] ** 2))
+    gauss = radau["trace_log_slq"]
+    assert radau["trace_log_tail_lo"] < exact_remainder < gauss
+    upper_error = 0.5 * (gauss - radau["trace_log_tail_lo"])
+    assert_allclose(radau["upper_error"], upper_error, rtol=1e-12)
+    assert upper_error > 0.0
+    assert plain["upper_error"] == 0.0
+    assert_allclose(radau["lower_error"], 0.5 * radau["trace_log_se"], atol=1e-12)
+    assert_allclose(radau["lower_error"], plain["lower_error"], atol=1e-12)
+    assert_allclose(radau["elbo_lw"], plain["elbo_lw"], atol=1e-12)
+    assert_allclose(radau["elbo_up"], plain["elbo_up"] + upper_error, rtol=1e-12)
+    # The true ELBO uses the exact trace-log and must lie below elbo_up.
+    true_shift = -0.5 * (exact_remainder - gauss)
+    assert radau["elbo_mean"] + true_shift <= radau["elbo_up"]
+
+
+@pmp("space", ["signal", "data"])
+def test_elbo_radau_bounds_the_analytic_prior_term(space):
+    # Gauss under-estimates the trace of the inverse, biasing the ELBO high.
+    response = np.diag([3.0, 2.0, 1.5, 1.0, 0.5, 0.25])
+    likelihood, samples = _make_linear_likelihood_and_samples(response)
+    _, stats = jft.estimate_evidence_lower_bound(
+        likelihood,
+        samples,
+        1,
+        trace_log_method="slq",
+        trace_log_space=space,
+        slq_order=2,
+        slq_num_samples=3,
+        slq_key=0,
+        analytic_prior_term=True,
+        use_radau_as_bound=True,
+        metric_jit=False,
+        output_directory=None,
+        verbose=False,
+    )
+
+    remaining = 1.0 + np.diag(response)[1:] ** 2
+    true_elbo = (
+        stats["elbo_mean"]
+        - 0.5 * (np.sum(np.log(remaining)) - stats["trace_log_slq"])
+        - 0.5 * (np.sum(1.0 / remaining) - stats["trace_inv_slq"])
+    )
+    assert_allclose(true_elbo, -1.4582, atol=1e-4)
+    assert stats["elbo_mean"] > true_elbo
+    assert stats["elbo_lw"] <= true_elbo <= stats["elbo_up"]
+
+
+def test_elbo_radau_handles_multiple_lower_endpoint_eigenvalue():
+    # More signal than data dofs: the metric has eigenvalue 1 many times over.
+    response = np.random.default_rng(0).standard_normal((20, 60))
+    likelihood, samples = _make_linear_likelihood_and_samples(response)
+    _, stats = jft.estimate_evidence_lower_bound(
+        likelihood,
+        samples,
+        5,
+        trace_log_method="slq",
+        trace_log_space="signal",
+        slq_num_samples=4,
+        slq_key=0,
+        use_radau_as_bound=True,
+        metric_jit=False,
+        output_directory=None,
+        verbose=False,
+    )
+
+    assert np.isfinite(stats["upper_error"])
+    # Gauss is exact here up to rounding, so Radau may tie it to the last ulp.
+    assert stats["trace_log_tail_lo"] <= stats["trace_log_slq"] * (1 + 1e-12)
 
 
 def test_elbo_radau_requires_exact_upper_endpoint():

@@ -15,7 +15,12 @@ from numpy.testing import assert_allclose
 from scipy.spatial import distance_matrix
 
 import nifty.re as jft
-from nifty.re.num.lanczos import _radau_unit, _slq_gauss_radau
+from nifty.re.num.lanczos import (
+    _gauss_unit,
+    _lanczos_tridiag,
+    _radau_unit,
+    _slq_gauss_radau,
+)
 
 jax.config.update("jax_enable_x64", True)
 
@@ -299,6 +304,83 @@ def test_radau_reports_endpoint_too_close_to_leading_spectrum():
     )
 
     assert jnp.isnan(value)
+
+
+@pmp("f, shift", [(jnp.log, 1.0), (jnp.log1p, 0.0)])
+def test_radau_lower_endpoint_and_gauss_bracket_each_probe(f, shift):
+    # Golub-Meurant: for log and log1p, Radau(lam_min) <= z^T f(A) z <= Gauss.
+    rng = np.random.default_rng(0)
+    n, order = 80, 6
+    q, _ = np.linalg.qr(rng.standard_normal((n, n)))
+    spectrum = shift + 1e2 / np.arange(1, n + 1) ** 1.5
+    matrix = (q * spectrum) @ q.T
+    f_matrix = (q * np.asarray(f(spectrum))) @ q.T
+    kw = dict(clip_eigs=True, eig_clip=1e-300, clip_eigs_max=None, nan_to_num=False)
+    for _ in range(10):
+        z = rng.choice([-1.0, 1.0], n)
+        alpha, off, _ = _lanczos_tridiag(
+            jnp.asarray(z / np.sqrt(n)),
+            lambda v: jnp.asarray(matrix) @ v,
+            order=order,
+            eps=1e-12,
+            reorth_mode=2,
+            reorth_k=6,
+        )
+        exact = z @ f_matrix @ z
+        gauss = n * float(_gauss_unit(alpha, off, f, **kw))
+        lower = n * float(_radau_unit(alpha, off, shift, f, eps=1e-12, **kw))
+        lam_max = 1.01 * spectrum.max()
+        upper = n * float(_radau_unit(alpha, off, lam_max, f, eps=1e-12, **kw))
+        assert lower < exact < gauss <= upper
+
+
+def test_radau_is_exact_when_its_nodes_are_the_spectrum():
+    # Five distinct eigenvalues including lam_min: the 5-node Radau rule with a
+    # node fixed at lam_min reproduces the spectral measure exactly.
+    rng = np.random.default_rng(1)
+    spectrum = np.repeat([1.0, 2.0, 3.0, 5.0, 8.0], 8)
+    n = spectrum.size
+    q, _ = np.linalg.qr(rng.standard_normal((n, n)))
+    matrix = (q * spectrum) @ q.T
+    z = rng.choice([-1.0, 1.0], n)
+    alpha, off, _ = _lanczos_tridiag(
+        jnp.asarray(z / np.sqrt(n)),
+        lambda v: jnp.asarray(matrix) @ v,
+        order=5,
+        eps=1e-12,
+        reorth_mode=2,
+        reorth_k=6,
+    )
+    kw = dict(clip_eigs=True, eig_clip=1e-300, clip_eigs_max=None, nan_to_num=False)
+    exact = z @ ((q * np.log(spectrum)) @ q.T) @ z
+    radau = n * float(_radau_unit(alpha, off, 1.0, jnp.log, eps=1e-12, **kw))
+    assert_allclose(radau, exact, rtol=1e-10)
+
+
+def test_slq_radau_brackets_extra_functions_from_the_other_side():
+    # Rademacher probes on a diagonal matrix see the exact trace. With fewer
+    # Lanczos steps than distinct eigenvalues, Gauss and Radau(lam_min) bracket
+    # it: from above for log, from below for 1/x.
+    spectrum = jnp.repeat(jnp.array([1.0, 2.0, 3.0, 5.0, 8.0]), 8)
+    kwargs = dict(
+        num_samples=3,
+        key=random.PRNGKey(0),
+        lam_min=1.0,
+        lam_max=10.0,
+        compute_radau=True,
+        reorthogonalize="full",
+    )
+    inv = lambda x: 1.0 / x
+    result = _slq_gauss_radau(
+        jnp.diag(spectrum), jnp.log, 3, extra_fns={"inv": inv}, **kwargs
+    )
+    inv_only = _slq_gauss_radau(jnp.diag(spectrum), inv, 3, **kwargs)
+
+    exact_log = float(jnp.sum(jnp.log(spectrum)))
+    exact_inv = float(jnp.sum(1.0 / spectrum))
+    assert result["radau_lo"] < exact_log < result["estimate"]
+    assert result["extra_inv_estimate"] < exact_inv < result["extra_inv_radau_lo"]
+    assert_allclose(result["extra_inv_radau_lo"], inv_only["radau_lo"], rtol=1e-12)
 
 
 def test_slq_radau_is_opt_in_without_an_extra_lanczos_pass():
