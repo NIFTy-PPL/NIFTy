@@ -744,7 +744,9 @@ def estimate_evidence_lower_bound(
         series needs the eigenvalues of :math:`E_i` well inside the unit
         circle; for strongly nonlinear models the truncation error is not
         part of the SE and can exceed it. Each probe costs two CG solves with
-        :math:`\\bar\\Lambda`.
+        :math:`\\bar\\Lambda` per sample. They are unpreconditioned: at high
+        signal-to-noise each can take up to 20 metric applications per sampled
+        dof, and a warning is logged when a solve hits that limit.
         The samples must be geoVI samples drawn at `samples.pos` (the
         expansion point). `optimize_kl` returns samples drawn at the previous
         iterate; redraw them at `samples.pos` (e.g. with `draw_residual`) to be
