@@ -29,6 +29,10 @@ Change categories:
     `{prefix}_eigenvalues.npy` and `{prefix}_eigenvectors.npy` to
     `{prefix}_signal_eigenvalues.npy` and `{prefix}_signal_eigenvectors.npy`,
     or the corresponding `_data` names for data-space calculations.
+  - `estimate_evidence_lower_bound` no longer saves the metric eigensystem by
+    default: `output_directory` defaults to `None` instead of `""`, which
+    wrote the cumulative eigenvectors into the working directory after every
+    batch (#468). Pass `output_directory` to save and resume.
   - `VariableCovarianceGaussian` and `VariableCovarianceStudentT` raise a
     `ValueError` if the mean or the scale does not have the data's shape, and
     `VariableCovarianceStudentT` if `dof` does not broadcast to it. Before, a

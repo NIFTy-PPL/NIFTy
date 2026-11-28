@@ -448,7 +448,7 @@ def estimate_evidence_lower_bound(
     tol=0.0,
     verbose=True,
     metric_jit=True,
-    output_directory="",
+    output_directory=None,
     save_eigensystem_prefix="metric",
     resume_eigenvectors=None,
     resume_eigenvalues=None,
@@ -544,7 +544,9 @@ def estimate_evidence_lower_bound(
     output_directory : Optional[str]
         If set, saves the cumulative metric eigenvalues and eigenvectors after
         each batch to `{output_directory}/{prefix}_eigenvalues.npy` and
-        `{output_directory}/{prefix}_eigenvectors.npy`.
+        `{output_directory}/{prefix}_eigenvectors.npy`. An empty string
+        saves into the current working directory. Default is None (nothing
+        is saved).
     save_eigensystem_prefix : str
         Prefix for eigensystem filenames. A suffix `_signal` or `_data` is
         appended automatically depending on the selected trace-log space.
