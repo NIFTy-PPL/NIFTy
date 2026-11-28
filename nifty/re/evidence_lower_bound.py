@@ -609,7 +609,8 @@ def estimate_evidence_lower_bound(
         added to `lower_error`.
         These per-probe bounds are rigorous in exact arithmetic, given that
         the spectrum of the deflated operator lies within the endpoints. The
-        lower endpoint is 1 in signal space and 0 in data space; the upper one
+        lower endpoint is just below 1 in signal space and 0 in data space
+        (a data-space null space makes the quadrature fail); the upper one
         is the smallest computed eigenvalue and is valid only if the
         eigensolver found the true leading eigenvalues. Lanczos without
         reorthogonalization does not give strict bounds. At least one exact
