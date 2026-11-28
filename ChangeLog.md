@@ -46,7 +46,8 @@ Change categories:
     unchanged and only describes the spread of the energy under the
     approximate posterior. The new `sample_quality`, the mean of
     `r^T Lambda r / N` over the residuals, is 1 for exact samples and flags
-    under-converged sampling.
+    under-converged sampling. With a single antithetic pair the error is
+    undefined and `mc_se`, `elbo_se`, `elbo_lw` and `elbo_up` are NaN.
 
 # NIFTy.cl
 - New features
