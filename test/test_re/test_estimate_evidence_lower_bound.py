@@ -1467,7 +1467,7 @@ def test_elbo_geovi_entropy_correction_matches_exact(point_estimates):
     est = stats["geovi_entropy_correction"]
     se = stats["geovi_entropy_correction_se"]
     assert abs(np.mean(exact)) > 3 * se  # the correction is resolved
-    assert abs(est - np.mean(exact)) < se
+    assert abs(est - np.mean(exact)) < 2 * se  # 1 SE would hinge on the probe draw
 
 
 def test_elbo_geovi_entropy_correction_vanishes_for_linear_model():
@@ -1493,11 +1493,15 @@ def test_elbo_geovi_entropy_correction_vanishes_for_linear_model():
     assert "geovi_entropy_correction" not in default  # opt-in
 
 
-def test_elbo_geovi_entropy_probes_must_be_non_negative():
+@pmp("dtype, probes", [(jnp.float64, -1), (jnp.float32, 1)])
+def test_elbo_geovi_entropy_probes_rejects_invalid_input(dtype, probes):
     likelihood, samples = _make_simple_likelihood_and_samples()
+    samples = jft.Samples(
+        pos=samples.pos.astype(dtype), samples=samples._samples.astype(dtype)
+    )
     with pytest.raises(ValueError, match="geovi_entropy_probes"):
         jft.estimate_evidence_lower_bound(
-            likelihood, samples, 1, geovi_entropy_probes=-1, verbose=False
+            likelihood, samples, 1, geovi_entropy_probes=probes, verbose=False
         )
 
 

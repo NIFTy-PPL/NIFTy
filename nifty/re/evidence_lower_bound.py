@@ -230,10 +230,12 @@ def _geovi_entropy_correction(
 
     def apply_e(x, v):
         w = lsm(tree_map(jnp.subtract, rsm(x, v), rsm(pos, v)))
-        # Λ̄ >= 1, so the error of E v is at most the residual. Bound it
-        # relative to |v|, not to the possibly much larger |w|. CG's fallback
-        # maxiter without its cap of 200.
-        tol = min(jnp.finfo(pos_flat.dtype).eps ** 0.5, 1e-5)
+        # Target the residual relative to |v|, not to the possibly much larger
+        # |w|. For ill-conditioned Λ̄, CG usually ends on its rounding stop
+        # above this target, but the leftover residual lies in stiff directions
+        # that Λ̄⁻¹ damps (checked against dense solves in the tests). CG's
+        # fallback maxiter without its cap of 200.
+        tol = jnp.finfo(pos_flat.dtype).eps ** 0.5
         y, info = conjugate_gradient.static_cg(
             lambda y: y + lsm(rsm(pos, y)),
             w,
@@ -744,10 +746,12 @@ def estimate_evidence_lower_bound(
         part of the SE and can exceed it. Each probe costs two CG solves with
         :math:`\\bar\\Lambda`.
         The samples must be geoVI samples drawn at `samples.pos` (the
-        expansion point); samples that `optimize_kl` moved to a new
-        position after drawing them, and MGVI samples (whose entropy above is
-        exact), give a meaningless value. With point estimates, :math:`\\Delta`
-        covers the sampled block only.
+        expansion point). `optimize_kl` returns samples drawn at the previous
+        iterate; redraw them at `samples.pos` (e.g. with `draw_residual`) to be
+        safe. MGVI samples (whose entropy above is exact) give a meaningless
+        value. With point estimates, :math:`\\Delta` covers the sampled block
+        only. Requires float64 latents: in single precision the CG solves stop
+        early and the result is wrong.
 
     Returns
     -------
@@ -855,6 +859,8 @@ def estimate_evidence_lower_bound(
         or geovi_entropy_probes < 0
     ):
         raise ValueError("geovi_entropy_probes must be a non-negative integer.")
+    if geovi_entropy_probes and _ravel(samples.pos).dtype != np.float64:
+        raise ValueError("geovi_entropy_probes needs float64 latents.")
 
     if trace_log_method == "eigsh":
         slq_only_options = [
