@@ -20,6 +20,12 @@ Change categories:
   - Add `point_estimates` to `estimate_evidence_lower_bound`. Samples drawn
     with point estimates previously got ½ per frozen dof too much entropy, so
     the estimate exceeded the evidence (#470).
+  - Add the opt-in diagnostic `geovi_entropy_probes` to
+    `estimate_evidence_lower_bound`. For geoVI samples, the ELBO uses the
+    MGVI entropy at the expansion point and ignores the per-sample Jacobian
+    of the geoVI map. The new `geovi_entropy_correction` estimates that
+    second-order term with Hutchinson probes and reports its standard error;
+    it is not added to `elbo_mean` (#475).
 - Changes
   - Consolidate the public Lanczos and stochastic log-determinant routines with
     the SLQ implementation used by the ELBO estimator so all entry points share

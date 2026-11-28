@@ -3,6 +3,7 @@
 # SPDX-License-Identifier: GPL-2.0+ OR BSD-2-Clause
 # Author: Matteo Guardiani
 
+import functools
 import importlib
 
 import jax
@@ -1410,3 +1411,100 @@ def test_elbo_slq_se_matches_spread_over_probe_keys(space):
     assert_allclose(np.mean(slq_ses), spread, rtol=0.25)
     # Trace-log and trace-inverse are anti-correlated over the shared probes.
     assert np.mean(linear_sums) > 1.5 * spread
+
+
+@functools.lru_cache
+def _geovi_problem(point_estimates):
+    """geoVI samples of a nonlinear model and the exact entropy correction."""
+    n, m, sig, n_pairs = 30, 24, 0.1, 8
+    rng = np.random.default_rng(1)
+    K = jnp.asarray(rng.standard_normal((m, n)) / np.sqrt(n))
+    domain = {
+        "x": jax.ShapeDtypeStruct((n,), jnp.float64),
+        "b": jax.ShapeDtypeStruct((1,), jnp.float64),
+    }
+    forward = jft.Model(lambda p: jnp.exp(K @ p["x"] + p["b"]), domain=domain)
+    pos = jft.Vector({"x": jnp.asarray(rng.standard_normal(n)), "b": jnp.array([0.2])})
+    d = forward(pos) + sig * rng.standard_normal(m)
+    lh = jft.Gaussian(d, noise_cov_inv=lambda r: r / sig**2).amend(forward)
+    draw = jax.jit(
+        lambda k: jft.draw_residual(
+            lh,
+            pos,
+            k,
+            point_estimates=point_estimates,
+            minimize=jft.optimize._static_newton_cg,
+            minimize_kwargs=dict(xtol=1e-10, maxiter=50),
+            cg_kwargs=dict(absdelta=1e-12, maxiter=500),
+        )[0]
+    )
+    keys = random.split(random.PRNGKey(3), n_pairs)
+    res = tree_map(lambda *a: jnp.concatenate(a), *(draw(k) for k in keys))
+    samples = jft.Samples(pos=pos, samples=res, keys=keys)
+
+    # Dense log det of the geoVI map's Jacobian on the sampled block.
+    ravel = lambda x: jax.flatten_util.ravel_pytree(x)[0]
+    lh_f, p = lh.freeze(point_estimates=point_estimates, primals=pos)
+    p_flat, unravel = jax.flatten_util.ravel_pytree(p)
+    g = lambda x: x + ravel(lh_f.left_sqrt_metric(p, lh_f.transformation(unravel(x))))
+    logdet = lambda x: np.linalg.slogdet(np.asarray(jax.jacfwd(g)(x)))[1]
+    liquid = lambda s: ravel(lh.freeze(point_estimates=point_estimates, primals=s)[1])
+    exact = np.array([logdet(p_flat) - logdet(liquid(s)) for s in samples])
+    return lh, samples, exact
+
+
+@pmp("point_estimates", [(), ("b",)])
+def test_elbo_geovi_entropy_correction_matches_exact(point_estimates):
+    lh, samples, exact = _geovi_problem(point_estimates)
+    stats = {}
+    # Signal space without point estimates preconditions CG with the
+    # eigenpairs; data space never does. Both use the same probes.
+    for space in ("signal", "data"):
+        _, stats[space] = jft.estimate_evidence_lower_bound(
+            lh,
+            samples,
+            3,
+            trace_log_method="slq",
+            trace_log_space=space,
+            point_estimates=point_estimates,
+            geovi_entropy_probes=16,
+            output_directory=None,
+            verbose=False,
+        )
+    est = stats["signal"]["geovi_entropy_correction"]
+    se = stats["signal"]["geovi_entropy_correction_se"]
+    assert_allclose(stats["data"]["geovi_entropy_correction"], est, rtol=1e-7)
+    assert abs(np.mean(exact)) > 3 * se  # the correction is resolved
+    assert abs(est - np.mean(exact)) < se
+    assert stats["signal"]["geovi_elbo_se"] > se
+
+
+def test_elbo_geovi_entropy_correction_vanishes_for_linear_model():
+    likelihood, _, post_mean, _ = _wiener_filter()
+    res = 0.3 * np.random.default_rng(3).standard_normal((3, post_mean.size))
+    samples = _antithetic(post_mean, res, random.split(random.PRNGKey(0), 3))
+    _, stats = jft.estimate_evidence_lower_bound(
+        likelihood,
+        samples,
+        3,
+        trace_log_method="slq",
+        geovi_entropy_probes=4,
+        output_directory=None,
+        verbose=False,
+    )
+    assert stats["geovi_entropy_correction"] == 0.0
+    assert stats["geovi_entropy_correction_se"] == 0.0
+    assert stats["slq_se"] > 0.0
+    assert_allclose(stats["geovi_elbo_se"], stats["elbo_se"], rtol=1e-12)
+    _, default = jft.estimate_evidence_lower_bound(
+        likelihood, samples, 3, trace_log_method="slq", verbose=False
+    )
+    assert "geovi_entropy_correction" not in default  # opt-in
+
+
+def test_elbo_geovi_entropy_probes_must_be_non_negative():
+    likelihood, samples = _make_simple_likelihood_and_samples()
+    with pytest.raises(ValueError, match="geovi_entropy_probes"):
+        jft.estimate_evidence_lower_bound(
+            likelihood, samples, 1, geovi_entropy_probes=-1, verbose=False
+        )
