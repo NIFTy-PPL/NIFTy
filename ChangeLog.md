@@ -32,7 +32,9 @@ Change categories:
     the upper-endpoint Radau term widened that side instead. With
     `analytic_prior_term=True`, Gauss under-estimates the trace of the inverse
     covariance, so `lower_error` now includes half the gap to its
-    lower-endpoint Radau estimate.
+    lower-endpoint Radau estimate. A non-finite upper-endpoint Radau estimate
+    no longer raises, and in signal space the lower endpoint sits just below 1
+    so that a multiple eigenvalue 1 no longer makes the quadrature fail.
 - Breaking changes
   - Change saved ELBO eigensystem filenames from
     `{prefix}_eigenvalues.npy` and `{prefix}_eigenvectors.npy` to

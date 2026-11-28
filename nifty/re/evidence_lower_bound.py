@@ -920,7 +920,9 @@ def estimate_evidence_lower_bound(
                 )
             radau_kwargs = {}
             if use_radau_as_bound:
-                lam_min = float(eigenvalue_shift)
+                # Any endpoint <= λ_min keeps the bound; stepping just below 1
+                # avoids a Ritz value landing on a multiple eigenvalue 1.
+                lam_min = float(eigenvalue_shift) * (1.0 - 1e-8)
                 lam_max = float(np.min(eigenvalues)) if eigenvalues.size else np.nan
                 if not np.isfinite(lam_max):
                     raise ValueError(
@@ -983,7 +985,8 @@ def estimate_evidence_lower_bound(
                 if not (np.isfinite(lo) and np.isfinite(inv_lo)):
                     raise ValueError(
                         "Gauss-Radau quadrature failed because an endpoint is "
-                        "too close to the Lanczos spectrum."
+                        "too close to the Lanczos spectrum. If the data-space "
+                        "operator has a null space, use trace_log_space='auto'."
                     )
                 tail_lo, tail_hi = lo, hi
                 if analytic_prior_term:

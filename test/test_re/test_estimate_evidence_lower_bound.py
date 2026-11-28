@@ -879,6 +879,29 @@ def test_elbo_radau_bounds_the_analytic_prior_term(space):
     assert stats["elbo_lw"] <= true_elbo <= stats["elbo_up"]
 
 
+def test_elbo_radau_handles_multiple_lower_endpoint_eigenvalue():
+    # More signal than data dofs: the metric has eigenvalue 1 many times over.
+    response = np.random.default_rng(0).standard_normal((20, 60))
+    likelihood, samples = _make_linear_likelihood_and_samples(response)
+    _, stats = jft.estimate_evidence_lower_bound(
+        likelihood,
+        samples,
+        5,
+        trace_log_method="slq",
+        trace_log_space="signal",
+        slq_num_samples=4,
+        slq_key=0,
+        use_radau_as_bound=True,
+        metric_jit=False,
+        output_directory=None,
+        verbose=False,
+    )
+
+    assert np.isfinite(stats["upper_error"])
+    # Gauss is exact here up to rounding, so Radau may tie it to the last ulp.
+    assert stats["trace_log_tail_lo"] <= stats["trace_log_slq"] * (1 + 1e-12)
+
+
 def test_elbo_radau_requires_exact_upper_endpoint():
     likelihood, samples = _make_linear_likelihood_and_samples(np.diag([2.0, 1.0]))
     with pytest.raises(ValueError, match="at least one exact eigenvalue"):
