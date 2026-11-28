@@ -437,7 +437,10 @@ def _eigsh(
     return eigenvalues, eigenvectors
 
 
-def _log_weight_stats(log_w, antithetic, trace_log_se):
+_mirrored = jax.jit(lambda x: jnp.allclose(x[::2], -x[1::2]))
+
+
+def _log_weight_stats(log_w, antithetic, slq_se):
     """Control-variate ELBO, variational gap and importance-sampled evidence
     from log importance weights, with standard errors over antithetic pairs."""
     units = log_w.reshape(-1, 2) if antithetic else log_w[:, None]
@@ -454,11 +457,11 @@ def _log_weight_stats(log_w, antithetic, trace_log_se):
     w_means = w.mean(axis=1)
     return {
         "elbo_cv": float(means.mean()),
-        "elbo_cv_se": float(np.hypot(se(means), trace_log_se)),
+        "elbo_cv_se": float(np.hypot(se(means), slq_se)),
         "kl_gap": float(0.5 * var_terms.mean()),
         "kl_gap_se": float(0.5 * se(var_terms)),
         "log_evidence_is": float(log_w.max() + np.log(w.mean())),
-        "log_evidence_is_se": float(np.hypot(se(w_means) / w.mean(), trace_log_se)),
+        "log_evidence_is_se": float(np.hypot(se(w_means) / w.mean(), slq_se)),
         "is_ess": float(w.sum() ** 2 / np.sum(w**2)),
     }
 
@@ -751,11 +754,12 @@ def estimate_evidence_lower_bound(
           in `lower_error` and `upper_error` apply as for `elbo_mean`. The
           standard errors assume a light-tailed :math:`\\log w`, but
           :math:`\\log w` is often strongly skewed even for near-Gaussian
-          posteriors. Then, with 10-20 pairs, `kl_gap_se` can be an order of
-          magnitude too small and `kl_gap` usually underestimates the gap,
-          and `elbo_cv_se` and `log_evidence_is_se` are a few times too
-          small; with about 1000 pairs they are still about 1.5 times too
-          small. The keys are valid only for linear (MGVI) samples: for
+          posteriors. Then, with 10-20 pairs, `kl_gap_se` and
+          `log_evidence_is_se` can be an order of magnitude too small,
+          `kl_gap` usually underestimates the gap, and `elbo_cv_se` is a few
+          times too small; with about 1000 pairs `elbo_cv_se` is reliable and
+          the other two are still about 1.5-2 times too small. `kl_gap` and
+          the `_se` keys are NaN for a single pair or sample. The keys are valid only for linear (MGVI) samples: for
           geoVI samples, :math:`\\log q` needs the per-sample
           :math:`\\log|\\det \\partial g / \\partial \\xi|`, which is not
           included. A warning is logged unless the samples are exact
@@ -1214,8 +1218,7 @@ def estimate_evidence_lower_bound(
     if analytic_prior_term:  # elbo_samples hold the prior term's expectation
         log_w += prior_term - 0.5 * np.array([float(vdot(s, s)) for s in samples])
     exact_pairs = antithetic and all(
-        jax.jit(lambda x: jnp.allclose(x[::2], -x[1::2]))(x)
-        for x in tree_leaves(samples._samples)
+        _mirrored(x) for x in tree_leaves(samples._samples)
     )
     if not exact_pairs:
         logger.warning(
