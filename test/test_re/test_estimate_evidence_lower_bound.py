@@ -1064,3 +1064,53 @@ def test_elbo_all_false_point_estimates_allow_analytic_prior_term():
         **kwargs,
     )
     assert_allclose(elbo_pe, elbo, rtol=1e-12)
+
+
+@pmp(
+    "method, space",
+    [("eigsh", "signal"), ("eigsh", "data"), ("slq", "signal"), ("slq", "data")],
+)
+@pmp("cplx", [False, True])
+def test_elbo_matches_exact_evidence_linear_gaussian(cplx, method, space):
+    # With the exact posterior as Q the KL vanishes, so the ELBO is log Z.
+    rng = np.random.default_rng(11)
+    n, m, sig, n_pairs = 40, 30, 0.7, 200
+    cnoise = lambda *s: rng.normal(size=s) + (1j * rng.normal(size=s) if cplx else 0)
+    R = cnoise(m, n)
+    d = R @ rng.normal(size=n) + sig * cnoise(m)
+    # Realified data: a complex datum is two real dofs with variance sig**2 each.
+    Rr = np.vstack([R.real, R.imag]) if cplx else R
+    dr = np.concatenate([d.real, d.imag]) if cplx else d
+    C = sig**2 * np.eye(dr.size) + Rr @ Rr.T
+    log_z = (
+        -0.5 * dr @ np.linalg.solve(C, dr) - 0.5 * np.linalg.slogdet(2 * np.pi * C)[1]
+    )
+    # The energy drops 1/2 log det(2 pi N) over the realified data.
+    log_z += 0.5 * dr.size * np.log(2 * np.pi * sig**2)
+
+    domain = jax.ShapeDtypeStruct((n,), jnp.float64)
+    forward = jft.Model(lambda x: jnp.asarray(R) @ x, domain=domain)
+    lh = jft.Gaussian(jnp.asarray(d), noise_cov_inv=lambda x: x / sig**2).amend(forward)
+    prec = np.eye(n) + Rr.T @ Rr / sig**2
+    mean = np.linalg.solve(prec, Rr.T @ dr / sig**2)
+    r = (np.linalg.cholesky(np.linalg.inv(prec)) @ rng.normal(size=(n, n_pairs))).T
+    samples = jft.Samples(
+        pos=jnp.asarray(mean), samples=jnp.asarray(np.vstack([r, -r]))
+    )
+
+    if method == "eigsh":
+        kw = dict(compute_all=True)
+    else:
+        kw = dict(trace_log_method="slq", slq_num_samples=256)
+    elbo, stats = jft.estimate_evidence_lower_bound(
+        lh,
+        samples,
+        5,
+        trace_log_space=space,
+        verbose=False,
+        output_directory=None,
+        **kw,
+    )
+    pair_se = elbo.reshape(2, -1).mean(0).std(ddof=1) / np.sqrt(n_pairs)
+    se = pair_se + 0.5 * stats.get("trace_log_se", 0.0)
+    assert abs(stats["elbo_mean"] - log_z) < 4 * se
