@@ -1617,6 +1617,10 @@ def test_elbo_log_weight_stats_against_direct_formulas(antithetic):
     many = np.random.default_rng(0).standard_normal(20000)
     stats = _elbo_module()._log_weight_stats(many, antithetic, 0.0)
     assert_allclose(stats["kl_gap_se"], 0.5 * np.sqrt(2 / many.size), rtol=0.05)
+    # One pair (or sample) gives NaN errors, not a crash.
+    with np.errstate(divide="ignore", invalid="ignore"):
+        one = _elbo_module()._log_weight_stats(log_w[: 1 + antithetic], antithetic, 0)
+    assert np.isnan(one["kl_gap"]) and np.isfinite(one["elbo_cv"])
 
 
 def test_elbo_requires_samples():

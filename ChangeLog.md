@@ -28,6 +28,8 @@ Change categories:
     importance-sampled evidence `log_evidence_is`, each with a standard error
     over antithetic pairs, and the effective sample size `is_ess`.
 - Changes
+  - `estimate_evidence_lower_bound` raises a `ValueError` for `Samples`
+    without samples instead of returning a NaN ELBO (#474).
   - Consolidate the public Lanczos and stochastic log-determinant routines with
     the SLQ implementation used by the ELBO estimator so all entry points share
     one recurrence and Gaussian quadrature kernel.

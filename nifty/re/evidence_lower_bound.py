@@ -759,15 +759,17 @@ def estimate_evidence_lower_bound(
           `kl_gap` usually underestimates the gap, and `elbo_cv_se` is a few
           times too small; with about 1000 pairs `elbo_cv_se` is reliable and
           the other two are still about 1.5-2 times too small. `kl_gap` and
-          the `_se` keys are NaN for a single pair or sample. The keys are valid only for linear (MGVI) samples: for
-          geoVI samples, :math:`\\log q` needs the per-sample
-          :math:`\\log|\\det \\partial g / \\partial \\xi|`, which is not
-          included. A warning is logged unless the samples are exact
-          antithetic pairs with pair keys. With truncated CG the samples do
-          not follow :math:`q`, and `elbo_cv` is then not a strict lower
-          bound. With `point_estimates` the weights cover the sampled block
-          and carry the same Laplace term of the point-estimated block as
-          `elbo_mean`.
+          the `_se` keys are NaN for a single pair or sample. The keys are
+          valid only for linear (MGVI) samples: for geoVI samples,
+          :math:`\\log q` needs the per-sample :math:`\\log|\\det \\partial g
+          / \\partial \\xi|`, which is not included. A warning is logged
+          unless the samples are exact antithetic pairs with pair keys. With
+          truncated CG, or with residuals drawn at an earlier position (as
+          `optimize_kl` returns them, moved to the position after the last
+          KL step), the samples do not follow :math:`q`, and `elbo_cv` is
+          then not a strict lower bound and `log_evidence_is` is biased. With
+          `point_estimates` the weights cover the sampled block and carry the
+          same Laplace term of the point-estimated block as `elbo_mean`.
         - `trace_inv_exact`, `trace_inv_slq`, `trace_inv_const`, `trace_inv_se`,
           `trace_inv_total`, `prior_mean_sq`, `prior_term`: returned when
           `analytic_prior_term=True`.
