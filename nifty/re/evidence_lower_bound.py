@@ -632,7 +632,10 @@ def estimate_evidence_lower_bound(
         Dictionary with a summary of the statistics of the estimated ELBO.
         The keys of this dictionary are:
 
-        - `elbo_mean`: mean of the ELBO samples.
+        - `elbo_mean`: mean of the ELBO samples. For `trace_log_method="eigsh"`
+          the metric eigenvalues that were not computed are taken as 1
+          (0 for the data-space operator), which overestimates the ELBO; only
+          `elbo_lw` accounts for them.
         - `elbo_std`: standard deviation of the ELBO samples (sampling spread).
         - `elbo_se`: standard error of the ELBO mean (`elbo_std / sqrt(n_samples)`).
         - `elbo_up`: `elbo_mean + elbo_std` (one-sigma upper envelope).
@@ -661,7 +664,11 @@ def estimate_evidence_lower_bound(
     For example, for a Gaussian distributed signal and a linear problem
     (Wiener Filter problem) the only term missing is
     :math:`-\\frac1 2 \\log \\det |2 \\pi N|`,
-    where :math:`N` is the noise covariance matrix.
+    where :math:`N` is the noise covariance matrix. For complex data,
+    :math:`N` is the variance of each real component and the determinant runs
+    over the (Re, Im)-split data, so a complex datum with noise variance
+    :math:`\\sigma^2` per component contributes
+    :math:`-\\log(2 \\pi \\sigma^2)` to the missing term.
 
     See also
     --------
