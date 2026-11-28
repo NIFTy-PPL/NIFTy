@@ -489,6 +489,7 @@ def test_elbo_radau_clamps_rounded_exact_endpoint(monkeypatch):
     )
 
     assert np.isfinite(stats["lower_error"])
+    assert np.isfinite(stats["upper_error"])
     assert_allclose(stats["trace_log_exact"], 0.0, atol=2e-12)
 
 
@@ -776,6 +777,43 @@ def test_elbo_radau_statistics_are_opt_in():
     assert "trace_log_tail_hi" in radau_stats
 
 
+def test_elbo_radau_widens_only_the_upper_side():
+    # Rademacher probes on a diagonal metric see the exact remainder trace.
+    response = np.diag([3.0, 2.0, 1.5, 1.0, 0.5, 0.25])
+    likelihood, samples = _make_linear_likelihood_and_samples(response)
+    kwargs = dict(
+        n_eigenvalues=1,
+        trace_log_method="slq",
+        trace_log_space="signal",
+        slq_order=2,
+        slq_num_samples=3,
+        slq_key=0,
+        metric_jit=False,
+        output_directory=None,
+        verbose=False,
+    )
+
+    _, plain = jft.estimate_evidence_lower_bound(likelihood, samples, **kwargs)
+    _, radau = jft.estimate_evidence_lower_bound(
+        likelihood, samples, use_radau_as_bound=True, **kwargs
+    )
+
+    exact_remainder = np.sum(np.log1p(np.diag(response)[1:] ** 2))
+    gauss = radau["trace_log_slq"]
+    assert radau["trace_log_tail_lo"] < exact_remainder < gauss
+    upper_error = 0.5 * (gauss - radau["trace_log_tail_lo"])
+    assert_allclose(radau["upper_error"], upper_error, rtol=1e-12)
+    assert upper_error > 0.0
+    assert plain["upper_error"] == 0.0
+    assert_allclose(radau["lower_error"], 0.5 * radau["trace_log_se"], atol=1e-12)
+    assert_allclose(radau["lower_error"], plain["lower_error"], atol=1e-12)
+    assert_allclose(radau["elbo_lw"], plain["elbo_lw"], atol=1e-12)
+    assert_allclose(radau["elbo_up"], plain["elbo_up"] + upper_error, rtol=1e-12)
+    # The true ELBO uses the exact trace-log and must lie below elbo_up.
+    true_shift = -0.5 * (exact_remainder - gauss)
+    assert radau["elbo_mean"] + true_shift <= radau["elbo_up"]
+
+
 def test_elbo_radau_requires_exact_upper_endpoint():
     likelihood, samples = _make_linear_likelihood_and_samples(np.diag([2.0, 1.0]))
     with pytest.raises(ValueError, match="at least one exact eigenvalue"):
@@ -808,7 +846,9 @@ def _make_complex_likelihood_and_samples(
             rng.normal(size=(n_real, n_latent)) / np.sqrt(n_latent), dtype=rdtype
         )
         likelihood = (
-            jft.Gaussian(jnp.zeros(n_real, dtype=rdtype)).amend(lambda p: B @ p["x"], domain=dom)
+            jft.Gaussian(jnp.zeros(n_real, dtype=rdtype)).amend(
+                lambda p: B @ p["x"], domain=dom
+            )
             + likelihood
         )
     pos = jft.Vector({"x": jnp.zeros(n_latent, dtype=rdtype)})

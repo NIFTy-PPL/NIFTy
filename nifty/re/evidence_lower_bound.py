@@ -598,13 +598,19 @@ def estimate_evidence_lower_bound(
         (excluding A, f, order, num_samples, key, n, deflate_eigvecs, lam_min,
         lam_max, extra_fns, and compute_radau).
     use_radau_as_bound : bool
-        If True, compute two-endpoint Radau diagnostics and use the upper Radau
-        estimate on the *remaining* trace-log to build a more conservative
-        `lower_error`. At least one exact eigenvalue is required to provide an
-        upper spectral endpoint. The result is not guaranteed to be a rigorous
-        bound for arbitrary `f` (including log/log1p) unless the corresponding
-        conditions for Gauss–Radau bounds are met. Default is False, in which
-        case the one-sigma SLQ standard error is used.
+        If True, compute two-endpoint Gauss–Radau diagnostics for the
+        *remaining* trace-log and report `upper_error`, which widens `elbo_up`.
+        For f = log and f = log1p, the Gauss rule over-estimates each probe's
+        quadratic form and Radau with the lower endpoint under-estimates it
+        (Golub–Meurant), so the Gauss SLQ estimate already makes the ELBO
+        conservative and only the upper side needs a deterministic envelope.
+        These per-probe bounds are rigorous in exact arithmetic, given that
+        the spectrum of the deflated operator lies within the endpoints. The
+        lower endpoint is 1 in signal space and 0 in data space; the upper one
+        is the smallest computed eigenvalue and is valid only if the
+        eigensolver found the true leading eigenvalues. Lanczos without
+        reorthogonalization does not give strict bounds. At least one exact
+        eigenvalue is required. Default is False.
     slq_jit : bool
         If True, JIT-compile the SLQ computation. This closes over `A`, `f`,
         `order`, and `num_samples` so they are treated as static. Compilation
@@ -635,7 +641,8 @@ def estimate_evidence_lower_bound(
         - `elbo_mean`: mean of the ELBO samples.
         - `elbo_std`: standard deviation of the ELBO samples (sampling spread).
         - `elbo_se`: standard error of the ELBO mean (`elbo_std / sqrt(n_samples)`).
-        - `elbo_up`: `elbo_mean + elbo_std` (one-sigma upper envelope).
+        - `elbo_up`: `elbo_mean + elbo_std + upper_error` (one-sigma upper
+          envelope).
         - `elbo_lw`: `elbo_mean - elbo_std - lower_error` (one-sigma lower estimate).
         - `lower_error`: estimate of the residual trace-log uncertainty.
           For `trace_log_method="eigsh"` this is the legacy lower-bound term
@@ -644,6 +651,10 @@ def estimate_evidence_lower_bound(
           error of the remaining trace-log, not a rigorous bound.
           If `analytic_prior_term=True`, an additional term from the SLQ
           standard error of the trace-inverse estimate is included.
+        - `upper_error`: half the gap between the Gauss and the lower-endpoint
+          Radau estimates of the remaining trace-log, i.e. how much the
+          trace-log term can raise the ELBO above `elbo_mean`. Zero unless
+          `use_radau_as_bound=True`.
         - `trace_inv_exact`, `trace_inv_slq`, `trace_inv_const`, `trace_inv_se`,
           `trace_inv_total`, `prior_mean_sq`, `prior_term`: returned when
           `analytic_prior_term=True`.
@@ -818,6 +829,7 @@ def estimate_evidence_lower_bound(
     # Return a list of ELBO samples and a summary of the ELBO statistics
     log_eigenvalues = log_np(eigenvalues)
     tr_log_lat_cov_lower = 0.0
+    tr_log_lat_cov_upper = 0.0
     exact_log = np.sum(log_eigenvalues)
     slq_remainder = 0.0
     slq_remainder_se = 0.0
@@ -969,10 +981,11 @@ def estimate_evidence_lower_bound(
                     f"(SE {slq_remainder_se:.2e})."
                 )
         tr_log_lat_cov = -0.5 * (exact_log + slq_remainder)
-        if use_radau_as_bound and tail_hi is not None:
-            tr_log_lat_cov_lower = 0.5 * max(0.0, tail_hi - slq_remainder)
-        else:
-            tr_log_lat_cov_lower = 0.5 * slq_remainder_se
+        tr_log_lat_cov_lower = 0.5 * slq_remainder_se
+        # Gauss over-estimates zᵀlog(A)z (ELBO side is conservative); Radau(λ_min)
+        # under-estimates it, which bounds how much higher the ELBO can be.
+        if tail_lo is not None:
+            tr_log_lat_cov_upper = 0.5 * max(0.0, slq_remainder - tail_lo)
     trace_inv_total = 0.0
     prior_term = 0.0
     if analytic_prior_term:
@@ -986,7 +999,7 @@ def estimate_evidence_lower_bound(
         list(posterior_contribution - sample_energy(s) - prior_term for s in samples)
     )
 
-    stats = {"lower_error": tr_log_lat_cov_lower}
+    stats = {"lower_error": tr_log_lat_cov_lower, "upper_error": tr_log_lat_cov_upper}
     if analytic_prior_term:
         stats.update(
             {
@@ -1017,7 +1030,7 @@ def estimate_evidence_lower_bound(
     elbo_mean = np.mean(elbo_samples)
     elbo_std = np.std(elbo_samples, ddof=1)
     elbo_se = elbo_std / np.sqrt(len(samples)) if len(samples) > 0 else 0.0
-    elbo_up = elbo_mean + elbo_std
+    elbo_up = elbo_mean + elbo_std + stats["upper_error"]
     elbo_lw = elbo_mean - elbo_std - stats["lower_error"]
     stats["elbo_lw"], stats["elbo_mean"], stats["elbo_up"] = (
         elbo_lw,
