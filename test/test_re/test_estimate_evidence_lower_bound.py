@@ -155,7 +155,14 @@ def test_estimate_evidence_lower_bound(seed):
     # Estimate the ELBO
     elbo, stats = jft.estimate_evidence_lower_bound(likelihood_energy, samples, 2)
 
-    assert stats["elbo_lw"] <= nifty_adjusted_evidence <= stats["elbo_up"]
+    # `elbo_se` is a one-sigma error of the mean; allow three sigma.
+    width = 3 * stats["elbo_se"]
+    lower = stats["elbo_mean"] - width - stats["lower_error"]
+    assert lower <= nifty_adjusted_evidence <= stats["elbo_mean"] + width
+    # Linear model: the offset from the evidence is the finite-sample error of
+    # <r^T Lambda r>, which `sample_quality` measures (N = 2 latent dofs).
+    offset = stats["elbo_mean"] - nifty_adjusted_evidence
+    assert_allclose(offset, 1.0 - stats["sample_quality"], atol=1e-3)
 
 
 @pmp("seed", [42, 18])
@@ -808,7 +815,9 @@ def _make_complex_likelihood_and_samples(
             rng.normal(size=(n_real, n_latent)) / np.sqrt(n_latent), dtype=rdtype
         )
         likelihood = (
-            jft.Gaussian(jnp.zeros(n_real, dtype=rdtype)).amend(lambda p: B @ p["x"], domain=dom)
+            jft.Gaussian(jnp.zeros(n_real, dtype=rdtype)).amend(
+                lambda p: B @ p["x"], domain=dom
+            )
             + likelihood
         )
     pos = jft.Vector({"x": jnp.zeros(n_latent, dtype=rdtype)})
@@ -953,3 +962,139 @@ def test_elbo_single_precision_under_x64():
         )[0]
         assert np.all(np.isfinite(exact[space])) and np.all(np.isfinite(slq[space]))
     assert_allclose(exact["data"], exact["signal"], rtol=1e-4)
+
+
+def _wiener_filter(*, n=30, m=20, seed=1):
+    """Wiener filter with unit noise, its exact posterior and log-evidence."""
+    rng = np.random.default_rng(seed)
+    R = rng.standard_normal((m, n)) * 3.0 / np.sqrt(n)
+    d = R @ rng.standard_normal(n) + rng.standard_normal(m)
+    forward = jft.Model(
+        lambda x: jnp.asarray(R) @ x, domain=jax.ShapeDtypeStruct((n,), jnp.float64)
+    )
+    likelihood = jft.Gaussian(jnp.asarray(d)).amend(forward)
+    Lam = np.eye(n) + R.T @ R
+    post_mean = np.linalg.solve(Lam, R.T @ d)
+    # log-evidence up to the constants NIFTy drops (unit noise)
+    C = np.eye(m) + R @ R.T
+    log_z = -0.5 * d @ np.linalg.solve(C, d) - 0.5 * np.linalg.slogdet(C)[1]
+    return likelihood, Lam, post_mean, log_z
+
+
+def _antithetic(pos, residuals, keys):
+    """Adjacent (+, -) pairs with one key per pair, as `optimize_kl` stores them."""
+    residuals = jnp.asarray(residuals)
+    zipped = jnp.stack((residuals, -residuals), axis=1).reshape(-1, pos.size)
+    return jft.Samples(pos=jnp.asarray(pos), samples=zipped, keys=keys)
+
+
+def test_elbo_mc_se_matches_spread_over_repeated_runs():
+    n, n_pairs, n_runs = 30, 5, 60
+    likelihood, Lam, post_mean, _ = _wiener_filter(n=n)
+    L_inv_T = np.linalg.inv(np.linalg.cholesky(Lam)).T  # r = L^-T z ~ N(0, Lam^-1)
+    rng = np.random.default_rng(7)
+
+    means, mc_ses, iid_ses = [], [], []
+    for _ in range(n_runs):
+        res = (L_inv_T @ rng.standard_normal((n, n_pairs))).T
+        samples = _antithetic(post_mean, res, random.split(random.PRNGKey(0), n_pairs))
+        elbo, stats = jft.estimate_evidence_lower_bound(
+            likelihood,
+            samples,
+            n,
+            compute_all=True,
+            metric_jit=False,
+            output_directory=None,
+            verbose=False,
+        )
+        means.append(stats["elbo_mean"])
+        mc_ses.append(stats["mc_se"])
+        iid_ses.append(np.std(elbo, ddof=1) / np.sqrt(elbo.size))
+        assert stats["elbo_se"] == stats["mc_se"]  # eigsh: no SLQ term
+        assert_allclose(stats["elbo_up"] - stats["elbo_mean"], stats["mc_se"])
+
+    # Pair mean H(m) + r^T Lam r / 2 has variance N/2 (r^T Lam r ~ chi^2_N).
+    expected = np.sqrt(n / 2 / n_pairs)
+    spread = np.std(means, ddof=1)
+    assert_allclose(spread, expected, rtol=0.2)
+    assert_allclose(np.mean(mc_ses), expected, rtol=0.1)
+    # Treating the 2 n_pairs members as independent is too small by sqrt(2).
+    assert np.mean(iid_ses) < 0.8 * spread
+
+
+def test_elbo_mc_se_without_pair_keys_treats_samples_as_independent():
+    likelihood, _, post_mean, _ = _wiener_filter()
+    rng = np.random.default_rng(3)
+    res = 0.3 * rng.standard_normal((3, post_mean.size))
+    pairs = _antithetic(post_mean, res, random.split(random.PRNGKey(0), 3))
+    plain = jft.Samples(pos=pairs.pos, samples=pairs._samples)
+    kw = dict(
+        n_eigenvalues=1,
+        compute_all=True,
+        metric_jit=False,
+        output_directory=None,
+        verbose=False,
+    )
+
+    elbo, stats = jft.estimate_evidence_lower_bound(likelihood, pairs, **kw)
+    pair_means = elbo.reshape(-1, 2).mean(axis=1)
+    assert_allclose(stats["mc_se"], np.std(pair_means, ddof=1) / np.sqrt(3))
+    _, stats = jft.estimate_evidence_lower_bound(likelihood, plain, **kw)
+    assert_allclose(stats["mc_se"], np.std(elbo, ddof=1) / np.sqrt(6))
+
+
+@pmp("maxiter", [3, 10])
+def test_elbo_sample_quality_predicts_truncated_cg_bias(maxiter):
+    n, n_pairs = 30, 4
+    likelihood, Lam, post_mean, log_z = _wiener_filter(n=n)
+    keys = random.split(random.PRNGKey(11), n_pairs)
+    res = [
+        jft.draw_linear_residual(
+            likelihood, jnp.asarray(post_mean), k, cg_kwargs=dict(maxiter=maxiter)
+        )[0]
+        for k in keys
+    ]
+    samples = _antithetic(post_mean, res, keys)
+    _, stats = jft.estimate_evidence_lower_bound(
+        likelihood,
+        samples,
+        n,
+        compute_all=True,
+        metric_jit=False,
+        output_directory=None,
+        verbose=False,
+    )
+
+    res = np.asarray(res)
+    quality = np.mean(np.einsum("ij,jk,ik->i", res, Lam, res)) / n
+    assert_allclose(stats["sample_quality"], quality, rtol=1e-10)
+    assert abs(quality - 1.0) > 0.05  # under-converged CG is visible
+    # Quadratic energy at the exact mean: the ELBO is off by N/2 (1 - quality).
+    assert_allclose(stats["elbo_mean"] - log_z, 0.5 * n * (1.0 - quality), atol=1e-8)
+
+
+def test_elbo_se_includes_slq_errors_and_lower_error_excludes_them():
+    # A dense response gives the Hutchinson probes a nonzero variance.
+    rng = np.random.default_rng(0)
+    likelihood, _ = _make_linear_likelihood_and_samples(rng.standard_normal((6, 6)))
+    samples = jft.Samples(pos=jnp.zeros(6), samples=jnp.asarray(rng.random((3, 6))))
+    _, stats = jft.estimate_evidence_lower_bound(
+        likelihood,
+        samples,
+        1,
+        trace_log_method="slq",
+        slq_order=6,
+        slq_num_samples=4,
+        slq_key=1,
+        analytic_prior_term=True,
+        metric_jit=False,
+        output_directory=None,
+        verbose=False,
+    )
+
+    slq_se = 0.5 * stats["trace_log_se"] + 0.5 * stats["trace_inv_se"]
+    assert min(stats["trace_log_se"], stats["trace_inv_se"]) > 0.1 * stats["mc_se"]
+    assert stats["lower_error"] == 0.0
+    assert_allclose(stats["elbo_se"], np.hypot(stats["mc_se"], slq_se))
+    assert_allclose(stats["elbo_lw"], stats["elbo_mean"] - stats["elbo_se"])
+    assert_allclose(stats["elbo_up"], stats["elbo_mean"] + stats["elbo_se"])

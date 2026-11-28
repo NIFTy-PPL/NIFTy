@@ -36,6 +36,17 @@ Change categories:
     only once instead of once per data point, such that energy and metric were
     silently wrong (#467). Broadcast mean and scale explicitly in the forward
     model instead.
+  - `estimate_evidence_lower_bound` returns errors of the estimate instead of
+    the posterior spread of the energy (#471). `elbo_se` is now the total
+    standard error, `sqrt(mc_se**2 + (trace_log_se / 2 + trace_inv_se / 2)**2)`,
+    where the new `mc_se` uses the pair means for antithetic samples as
+    produced by `optimize_kl`. `elbo_up = elbo_mean + elbo_se` and
+    `elbo_lw = elbo_mean - elbo_se - lower_error` replace `± elbo_std`, and
+    `lower_error` no longer contains the SLQ standard errors. `elbo_std` is
+    unchanged and only describes the spread of the energy under the
+    approximate posterior. The new `sample_quality`, the mean of
+    `r^T Lambda r / N` over the residuals, is 1 for exact samples and flags
+    under-converged sampling.
 
 # NIFTy.cl
 - New features
