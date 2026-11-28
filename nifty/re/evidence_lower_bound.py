@@ -696,8 +696,9 @@ def estimate_evidence_lower_bound(
           Zero unless `use_radau_as_bound=True`.
         - `sample_quality`: mean of `r^T Lambda r / N` over the sample
           residuals `r`, with the metric `Lambda` at `samples.pos` and `N`
-          the number of sampled (not point-estimated) dofs. It is 1 in expectation for exact samples of
-          `N(0, Lambda^{-1})`. For a quadratic energy, `elbo_mean` is off by
+          the number of sampled (not point-estimated) dofs. It is 1 in
+          expectation for exact samples of `N(0, Lambda^{-1})`. For a
+          quadratic energy and `analytic_prior_term=False`, `elbo_mean` is off by
           `N / 2 * (1 - sample_quality)` from the ELBO of exact samples, so
           values far from 1 flag under-converged sampling (e.g. truncated
           CG). The variational gap KL(q||p) is not part of any error above.
