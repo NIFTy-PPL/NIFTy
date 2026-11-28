@@ -15,7 +15,7 @@ import scipy.sparse.linalg as ssl
 from jax.tree_util import tree_map
 
 from .evi import Samples, _parse_jit
-from .likelihood import Likelihood
+from .likelihood import Likelihood, _parse_point_estimates
 from .logger import logger
 from .num.lanczos import _slq_gauss_radau
 from .optimize_kl import _StandardHamiltonian as StandardHamiltonian
@@ -465,6 +465,7 @@ def estimate_evidence_lower_bound(
     use_radau_as_bound=False,
     slq_jit=False,
     analytic_prior_term=False,
+    point_estimates=(),
 ):
     """Provides an estimate for the Evidence Lower Bound (ELBO).
 
@@ -621,7 +622,21 @@ def estimate_evidence_lower_bound(
         :math:`f(x)=1/(1+x)-1` (data space). The removed identity contribution
         is added back explicitly.
         Requires `trace_log_method="slq"` or `compute_all=True` when not all
-        eigenvalues are computed. Default is False.
+        eigenvalues are computed. Cannot be combined with `point_estimates`.
+        Default is False.
+    point_estimates : tree-like structure or tuple of str
+        Parameters the samples were drawn with as point estimates, in the
+        same format as for :func:`draw_linear_residual` and `optimize_kl`
+        (a tuple of keys or a boolean tree). Their residuals are zero, so
+        only the sampled dofs count towards :math:`N`. The trace-log stays
+        over the full metric; since
+        :math:`\\log\\det\\Lambda = \\log\\det\\Lambda_{aa} +
+        \\log\\det(\\Lambda/\\Lambda_{aa})`, the result is the ELBO over the
+        sampled block plus a Laplace approximation over the point-estimated
+        block. It is therefore an approximation of the evidence, not a strict
+        lower bound. For nonlinear models the KL-optimal point estimate need
+        not be the marginal mode the Laplace term assumes. Default is no
+        point estimates.
 
     Returns
     -------
@@ -703,11 +718,19 @@ def estimate_evidence_lower_bound(
                 "trace_log_method='slq'."
             )
 
+    if point_estimates and analytic_prior_term:
+        # The prior term would need the conditional covariance of the sampled block.
+        raise ValueError("analytic_prior_term cannot be combined with point_estimates.")
+
     hamiltonian = StandardHamiltonian(likelihood)
     metric = hamiltonian.metric
     metric_linop, metric_matvec, metric_size = _ravel_metric(
         metric, samples.pos, dtype=likelihood.target.dtype, metric_jit=metric_jit
     )
+    n_sampled_dofs = metric_size
+    if point_estimates:
+        _, _, p_frozen = _parse_point_estimates(point_estimates, samples.pos)
+        n_sampled_dofs -= _ravel(p_frozen).size
     n_data_points = (
         _n_real_dofs(likelihood.lsm_tangents_shape)
         if likelihood.lsm_tangents_shape is not None
@@ -980,7 +1003,7 @@ def estimate_evidence_lower_bound(
         prior_term = 0.5 * (trace_inv_total + prior_mean_sq)
         if trace_inv_remainder_se > 0.0:
             tr_log_lat_cov_lower += 0.5 * trace_inv_remainder_se
-    posterior_contribution = tr_log_lat_cov + 0.5 * metric_size
+    posterior_contribution = tr_log_lat_cov + 0.5 * n_sampled_dofs
     sample_energy = likelihood if analytic_prior_term else hamiltonian
     elbo_samples = np.array(
         list(posterior_contribution - sample_energy(s) - prior_term for s in samples)

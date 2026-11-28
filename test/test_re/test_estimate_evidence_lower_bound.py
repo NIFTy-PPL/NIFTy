@@ -808,7 +808,9 @@ def _make_complex_likelihood_and_samples(
             rng.normal(size=(n_real, n_latent)) / np.sqrt(n_latent), dtype=rdtype
         )
         likelihood = (
-            jft.Gaussian(jnp.zeros(n_real, dtype=rdtype)).amend(lambda p: B @ p["x"], domain=dom)
+            jft.Gaussian(jnp.zeros(n_real, dtype=rdtype)).amend(
+                lambda p: B @ p["x"], domain=dom
+            )
             + likelihood
         )
     pos = jft.Vector({"x": jnp.zeros(n_latent, dtype=rdtype)})
@@ -953,3 +955,64 @@ def test_elbo_single_precision_under_x64():
         )[0]
         assert np.all(np.isfinite(exact[space])) and np.all(np.isfinite(slq[space]))
     assert_allclose(exact["data"], exact["signal"], rtol=1e-4)
+
+
+def _make_point_estimate_problem(n_samples):
+    """Linear Gaussian model with a sampled block `a` and a point-estimated
+    block `b` at its exact posterior mean; returns the exact log evidence."""
+    rng = np.random.default_rng(3)
+    na, nb, m = 30, 10, 60
+    ra, rb = rng.standard_normal((m, na)), 3 * rng.standard_normal((m, nb))
+    d = ra @ rng.standard_normal(na) + rb @ rng.standard_normal(nb)
+    d += rng.standard_normal(m)
+    domain = {
+        "a": jax.ShapeDtypeStruct((na,), jnp.float64),
+        "b": jax.ShapeDtypeStruct((nb,), jnp.float64),
+    }
+    forward = jft.Model(lambda x: ra @ x["a"] + rb @ x["b"], domain=domain)
+    likelihood = jft.Gaussian(jnp.asarray(d)).amend(forward)
+    r = np.hstack([ra, rb])
+    cov_d = np.eye(m) + r @ r.T
+    # Same convention as the estimator: no -N/2 log(2 pi) terms.
+    log_z = -0.5 * d @ np.linalg.solve(cov_d, d) - 0.5 * np.linalg.slogdet(cov_d)[1]
+    precision = np.eye(na + nb) + r.T @ r
+    mean = np.linalg.solve(precision, r.T @ d)
+    pos = jft.Vector({"a": jnp.asarray(mean[:na]), "b": jnp.asarray(mean[na:])})
+    # Exact antithetic draws from q(a) = N(mean_a, precision_aa^-1), as
+    # `draw_linear_residual(..., point_estimates=("b",))` would give them.
+    chol = np.linalg.cholesky(precision[:na, :na])
+    res_a = np.linalg.solve(chol.T, rng.standard_normal((na, n_samples // 2))).T
+    res_a = np.concatenate([res_a, -res_a])
+    residuals = {"a": jnp.asarray(res_a), "b": jnp.zeros((len(res_a), nb))}
+    samples = jft.Samples(pos=pos, samples=jft.Vector(residuals))
+    return likelihood, samples, log_z, nb
+
+
+@pmp("point_estimates", [("b",), jft.Vector({"a": False, "b": True})])
+def test_elbo_point_estimates_match_exact_evidence(point_estimates):
+    likelihood, samples, log_z, nb = _make_point_estimate_problem(200)
+    kwargs = dict(compute_all=True, output_directory=None, verbose=False)
+    elbo, stats = jft.estimate_evidence_lower_bound(
+        likelihood, samples, 40, point_estimates=point_estimates, **kwargs
+    )
+    assert abs(stats["elbo_mean"] - log_z) < 3 * stats["elbo_se"]
+    # Ignoring the point estimates overcounts the entropy by 1/2 per frozen dof.
+    elbo_ignored, _ = jft.estimate_evidence_lower_bound(
+        likelihood, samples, 40, **kwargs
+    )
+    assert_allclose(elbo_ignored - elbo, 0.5 * nb, rtol=1e-10)
+
+
+def test_elbo_point_estimates_reject_analytic_prior_term():
+    likelihood, samples, _, _ = _make_point_estimate_problem(2)
+    with pytest.raises(ValueError, match="point_estimates"):
+        jft.estimate_evidence_lower_bound(
+            likelihood,
+            samples,
+            40,
+            compute_all=True,
+            analytic_prior_term=True,
+            point_estimates=("b",),
+            output_directory=None,
+            verbose=False,
+        )
