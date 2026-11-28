@@ -362,23 +362,25 @@ def test_slq_radau_brackets_extra_functions_from_the_other_side():
     # Lanczos steps than distinct eigenvalues, Gauss and Radau(lam_min) bracket
     # it: from above for log, from below for 1/x.
     spectrum = jnp.repeat(jnp.array([1.0, 2.0, 3.0, 5.0, 8.0]), 8)
-    result = _slq_gauss_radau(
-        jnp.diag(spectrum),
-        jnp.log,
-        3,
+    kwargs = dict(
         num_samples=3,
         key=random.PRNGKey(0),
         lam_min=1.0,
         lam_max=10.0,
-        extra_fns={"inv": lambda x: 1.0 / x},
         compute_radau=True,
         reorthogonalize="full",
     )
+    inv = lambda x: 1.0 / x
+    result = _slq_gauss_radau(
+        jnp.diag(spectrum), jnp.log, 3, extra_fns={"inv": inv}, **kwargs
+    )
+    inv_only = _slq_gauss_radau(jnp.diag(spectrum), inv, 3, **kwargs)
 
     exact_log = float(jnp.sum(jnp.log(spectrum)))
     exact_inv = float(jnp.sum(1.0 / spectrum))
     assert result["radau_lo"] < exact_log < result["estimate"]
     assert result["extra_inv_estimate"] < exact_inv < result["extra_inv_radau_lo"]
+    assert_allclose(result["extra_inv_radau_lo"], inv_only["radau_lo"], rtol=1e-12)
 
 
 def test_slq_radau_is_opt_in_without_an_extra_lanczos_pass():

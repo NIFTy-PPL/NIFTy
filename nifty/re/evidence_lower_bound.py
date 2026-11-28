@@ -984,10 +984,15 @@ def estimate_evidence_lower_bound(
                     else 0.0
                 )
                 if not (np.isfinite(lo) and np.isfinite(inv_lo)):
+                    hint = (
+                        " If the data-space operator has a null space, use "
+                        "trace_log_space='signal'."
+                        if use_data_space
+                        else ""
+                    )
                     raise ValueError(
                         "Gauss-Radau quadrature failed because an endpoint is "
-                        "too close to the Lanczos spectrum. If the data-space "
-                        "operator has a null space, use trace_log_space='signal'."
+                        "too close to the Lanczos spectrum." + hint
                     )
                 tail_lo, tail_hi = lo, hi
                 if analytic_prior_term:
