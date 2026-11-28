@@ -201,7 +201,7 @@ def _make_data_operator(likelihood, position, metric_jit):
 
 
 def _geovi_entropy_correction(
-    likelihood, samples, point_estimates, n_probes, eigenpairs, antithetic, metric_jit
+    likelihood, samples, point_estimates, n_probes, antithetic, metric_jit
 ):
     """Per-sample estimates of log det Λ̄ - log det G(ξᵢ) for geoVI samples.
 
@@ -209,18 +209,18 @@ def _geovi_entropy_correction(
     Λ̄ = G(ξ̄). With G(ξᵢ) = Λ̄ (1 + Eᵢ), Eᵢ = Λ̄⁻¹ Āᵀ (∂T(ξᵢ) - Ā), the
     difference is -log det(1 + Eᵢ) ≈ -tr Eᵢ + tr Eᵢ² / 2, estimated with
     `n_probes` Rademacher probes, shared by the two members of an antithetic
-    pair so the first-order probe noise cancels in the pair mean. `eigenpairs`
-    (orthonormal top eigenvectors and eigenvalues of Λ̄) precondition the CG
-    solves with Λ̄.
+    pair so the first-order probe noise cancels in the pair mean.
+
+    The CG solves are not preconditioned with the metric eigenpairs: in split
+    form, P Λ̄ P with P = Λ̄^(-1/2) on their span, CG stalls on rounding above
+    the target residual for ill-conditioned Λ̄ and biases the result.
+
+    A solve-free alternative, not implemented, is log|det Gᵢ| = ½ log det
+    GᵢᵀGᵢ by SLQ: GᵢᵀGᵢ is the operator the geoVI sampler applies
+    (`evi._nonlinear_residual_metric`), but SLQ on it gets no deflation.
     """
     lh, pos = likelihood.freeze(point_estimates=point_estimates, primals=samples.pos)
     pos_flat, unravel = jax.flatten_util.ravel_pytree(pos)
-    if eigenpairs is None:
-        precond = lambda v: v
-    else:
-        vecs, vals = (jnp.asarray(a, dtype=pos_flat.dtype) for a in eigenpairs)
-        # Λ̄^(-1/2) on the computed eigenspace, identity on the rest.
-        precond = lambda v: v + vecs @ ((vals**-0.5 - 1.0) * (vecs.T @ v))
 
     def rsm(x, v):
         return lh.right_sqrt_metric(x, unravel(v))
@@ -230,18 +230,17 @@ def _geovi_entropy_correction(
 
     def apply_e(x, v):
         w = lsm(tree_map(jnp.subtract, rsm(x, v), rsm(pos, v)))
-        mat = lambda y: precond(precond(y) + lsm(rsm(pos, precond(y))))
-        # Λ̄ >= 1 and |precond| <= 1, so the error of E v is at most the
-        # residual. Bound it relative to |v|, not to the possibly much larger
-        # |w|. CG's fallback maxiter without its cap of 200.
+        # Λ̄ >= 1, so the error of E v is at most the residual. Bound it
+        # relative to |v|, not to the possibly much larger |w|. CG's fallback
+        # maxiter without its cap of 200.
         tol = min(jnp.finfo(pos_flat.dtype).eps ** 0.5, 1e-5)
         y, info = conjugate_gradient.static_cg(
-            mat,
-            precond(w),
+            lambda y: y + lsm(rsm(pos, y)),
+            w,
             resnorm=tol * jnp.linalg.norm(v),
             maxiter=20 * pos_flat.size,
         )
-        return precond(y), info
+        return y, info
 
     def estimate(x, probes):
         def one(z):
@@ -743,16 +742,12 @@ def estimate_evidence_lower_bound(
         series needs the eigenvalues of :math:`E_i` well inside the unit
         circle; for strongly nonlinear models the truncation error is not
         part of the SE and can exceed it. Each probe costs two CG solves with
-        :math:`\\bar\\Lambda`, preconditioned by the computed eigenpairs when
-        they are signal-space eigenvectors and there are no point estimates.
+        :math:`\\bar\\Lambda`.
         The samples must be geoVI samples drawn at `samples.pos` (the
         expansion point); samples that `optimize_kl` moved to a new
         position after drawing them, and MGVI samples (whose entropy above is
         exact), give a meaningless value. With point estimates, :math:`\\Delta`
-        covers the sampled block only. A solve-free alternative, not
-        implemented, is :math:`\\log|\\det G_i| = \\frac12\\log\\det
-        G_i^\\dagger G_i` by SLQ, since :math:`G_i^\\dagger G_i` is the operator
-        the geoVI sampler applies (`_nonlinear_residual_metric`).
+        covers the sampled block only.
 
     Returns
     -------
@@ -1254,15 +1249,11 @@ def estimate_evidence_lower_bound(
         np.mean([np.vdot(r, metric_matvec(r)) for r in residuals]) / n_sampled_dofs
     )
     if geovi_entropy_probes:
-        precondition = eigenvectors is not None and not (
-            use_data_space or n_sampled_dofs < metric_size
-        )
         delta = _geovi_entropy_correction(
             likelihood,
             samples,
             point_estimates,
             geovi_entropy_probes,
-            (eigenvectors, eigenvalues) if precondition else None,
             antithetic,
             metric_jit,
         )
