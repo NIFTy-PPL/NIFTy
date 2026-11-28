@@ -228,27 +228,33 @@ def _geovi_entropy_correction(
     def lsm(t):
         return _ravel(lh.left_sqrt_metric(pos, t))
 
-    def solve(w):
-        lam = lambda v: v + lsm(rsm(pos, v))
-        mat = lambda y: precond(lam(precond(y)))
-        tol = jnp.finfo(pos_flat.dtype).eps ** 0.5
-        y, info = conjugate_gradient.static_cg(mat, precond(w), tol=tol)
+    def apply_e(x, v):
+        w = lsm(tree_map(jnp.subtract, rsm(x, v), rsm(pos, v)))
+        mat = lambda y: precond(precond(y) + lsm(rsm(pos, precond(y))))
+        # Λ̄ >= 1 and |precond| <= 1, so the error of E v is at most the
+        # residual. Bound it relative to |v|, not to the possibly much larger
+        # |w|. CG's fallback maxiter without its cap of 200.
+        tol = min(jnp.finfo(pos_flat.dtype).eps ** 0.5, 1e-5)
+        y, info = conjugate_gradient.static_cg(
+            mat,
+            precond(w),
+            resnorm=tol * jnp.linalg.norm(v),
+            maxiter=20 * pos_flat.size,
+        )
         return precond(y), info
 
     def estimate(x, probes):
-        def apply_e(v):
-            return solve(lsm(tree_map(jnp.subtract, rsm(x, v), rsm(pos, v))))
-
         def one(z):
-            ez, info1 = apply_e(z)
-            eez, info2 = apply_e(ez)
+            ez, info1 = apply_e(x, z)
+            eez, info2 = apply_e(x, ez)
             return -z @ ez + 0.5 * (z @ eez), jnp.maximum(info1, info2)
 
         est, info = jax.vmap(one)(probes)
         return jnp.mean(est), jnp.max(info)
 
     estimate = _parse_jit(metric_jit)(estimate)
-    keys = jax.random.split(jax.random.PRNGKey(0), len(samples))
+    # A stream disjoint from the default SLQ probes, so the two errors are independent.
+    keys = jax.random.split(jax.random.fold_in(jax.random.PRNGKey(0), 1), len(samples))
     if antithetic:
         keys = keys[np.arange(len(samples)) // 2]
     out = []
@@ -258,8 +264,8 @@ def _geovi_entropy_correction(
         )
         x = likelihood.freeze(point_estimates=point_estimates, primals=s)[1]
         est, info = estimate(x, probes)
-        if info != 0:
-            logger.warning(f"geoVI entropy correction: CG returned info {info}.")
+        if info > 0:  # -1 is CG's rounding stop on an SPD operator
+            logger.warning(f"geoVI entropy correction: CG did not converge ({info}).")
         out.append(float(est))
     return np.array(out)
 

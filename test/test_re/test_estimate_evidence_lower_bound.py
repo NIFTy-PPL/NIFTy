@@ -3,7 +3,6 @@
 # SPDX-License-Identifier: GPL-2.0+ OR BSD-2-Clause
 # Author: Matteo Guardiani
 
-import functools
 import importlib
 
 import jax
@@ -1413,7 +1412,6 @@ def test_elbo_slq_se_matches_spread_over_probe_keys(space):
     assert np.mean(linear_sums) > 1.5 * spread
 
 
-@functools.lru_cache
 def _geovi_problem(point_estimates):
     """geoVI samples of a nonlinear model and the exact entropy correction."""
     n, m, sig, n_pairs = 30, 24, 0.1, 8
@@ -1473,7 +1471,7 @@ def test_elbo_geovi_entropy_correction_matches_exact(point_estimates):
         )
     est = stats["signal"]["geovi_entropy_correction"]
     se = stats["signal"]["geovi_entropy_correction_se"]
-    assert_allclose(stats["data"]["geovi_entropy_correction"], est, rtol=1e-7)
+    assert_allclose(stats["data"]["geovi_entropy_correction"], est, rtol=1e-6)
     assert abs(np.mean(exact)) > 3 * se  # the correction is resolved
     assert abs(est - np.mean(exact)) < se
     assert stats["signal"]["geovi_elbo_se"] > se
@@ -1508,3 +1506,35 @@ def test_elbo_geovi_entropy_probes_must_be_non_negative():
         jft.estimate_evidence_lower_bound(
             likelihood, samples, 1, geovi_entropy_probes=-1, verbose=False
         )
+
+
+def test_elbo_geovi_entropy_correction_converges_when_ill_conditioned():
+    # More dofs than CG's default cap of 200 iterations, and solves that need
+    # more. Capped, the two spaces differ by several SE.
+    n, m, sig, n_pairs = 300, 250, 0.03, 2
+    rng = np.random.default_rng(1)
+    K = jnp.asarray(rng.standard_normal((m, n)) / np.sqrt(n))
+    domain = jax.ShapeDtypeStruct((n,), jnp.float64)
+    forward = jft.Model(lambda x: jnp.exp(K @ x), domain=domain)
+    pos = jnp.asarray(rng.standard_normal(n))
+    d = forward(pos) + sig * rng.standard_normal(m)
+    lh = jft.Gaussian(d, noise_cov_inv=lambda r: r / sig**2).amend(forward)
+    res = 0.05 * rng.standard_normal((n_pairs, n))
+    samples = _antithetic(pos, res, random.split(random.PRNGKey(0), n_pairs))
+    stats = [
+        jft.estimate_evidence_lower_bound(
+            lh,
+            samples,
+            20,
+            trace_log_method="slq",
+            trace_log_space=space,
+            geovi_entropy_probes=2,
+            output_directory=None,
+            verbose=False,
+        )[1]
+        for space in ("signal", "data")
+    ]
+    # The ARPACK eigenpairs that precondition the signal-space CG vary from
+    # run to run, so compare on the scale of the SE.
+    est = [st["geovi_entropy_correction"] for st in stats]
+    assert abs(est[0] - est[1]) < 0.2 * stats[1]["geovi_entropy_correction_se"]
