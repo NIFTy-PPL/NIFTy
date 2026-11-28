@@ -1410,3 +1410,167 @@ def test_elbo_slq_se_matches_spread_over_probe_keys(space):
     assert_allclose(np.mean(slq_ses), spread, rtol=0.25)
     # Trace-log and trace-inverse are anti-correlated over the shared probes.
     assert np.mean(linear_sums) > 1.5 * spread
+
+
+def _elbo_module():
+    return importlib.import_module("nifty.re.evidence_lower_bound")
+
+
+@pmp("analytic_prior_term", [False, True])
+@pmp("paired", [True, False])
+def test_elbo_log_weights_are_log_z_for_a_wiener_filter(analytic_prior_term, paired):
+    n, n_pairs = 30, 4
+    likelihood, Lam, post_mean, log_z = _wiener_filter(n=n)
+    # Any residuals: for a quadratic energy, log w = log Z at every sample.
+    res = np.random.default_rng(2).standard_normal((n_pairs, n))
+    samples = _antithetic(post_mean, res, random.split(random.PRNGKey(0), n_pairs))
+    if not paired:
+        samples = jft.Samples(pos=samples.pos, samples=samples._samples)
+    _, stats = jft.estimate_evidence_lower_bound(
+        likelihood,
+        samples,
+        n,
+        compute_all=True,
+        analytic_prior_term=analytic_prior_term,
+        metric_jit=False,
+        output_directory=None,
+        verbose=False,
+    )
+
+    assert_allclose(stats["elbo_cv"], log_z, rtol=0, atol=1e-8)
+    assert_allclose(stats["log_evidence_is"], log_z, rtol=0, atol=1e-8)
+    assert_allclose([stats["elbo_cv_se"], stats["kl_gap"]], 0.0, atol=1e-8)
+    assert_allclose(stats["is_ess"], 2 * n_pairs)
+    assert abs(stats["elbo_mean"] - log_z) > 1.0  # the plain estimate is off
+    if not analytic_prior_term:  # else elbo_mean has the exact prior term
+        assert_allclose(
+            stats["elbo_mean"] - stats["elbo_cv"],
+            0.5 * n * (1.0 - stats["sample_quality"]),
+            atol=1e-8,
+        )
+
+
+def test_elbo_log_weights_with_point_estimates_are_log_z():
+    likelihood, samples, log_z, _ = _make_point_estimate_problem(6)
+    _, stats = jft.estimate_evidence_lower_bound(
+        likelihood,
+        samples,
+        40,
+        point_estimates=("b",),
+        compute_all=True,
+        output_directory=None,
+        verbose=False,
+    )
+    assert_allclose(stats["elbo_cv"], log_z, rtol=0, atol=1e-8)
+    assert_allclose(stats["kl_gap"], 0.0, atol=1e-8)
+
+
+def test_elbo_log_weights_match_quadrature_for_a_nonlinear_toy():
+    """2-D model with exp forward, 6 data points and sigma = 0.3. The exact
+    ELBO of q = N(mean, Lam^-1), its variational gap and the evidence are
+    computed by quadrature on a grid."""
+    from scipy.special import logsumexp
+
+    sig, n_pairs = 0.3, 1000
+    rng = np.random.default_rng(5)
+    xs = np.linspace(-1.0, 1.0, 6)
+    A = np.stack([np.full(6, 1.2), 0.9 * xs], axis=1)
+    d = np.exp(A @ np.array([0.4, -0.7])) + sig * rng.standard_normal(6)
+
+    def ham(x):  # NIFTy convention: no normalization constants
+        return 0.5 * np.sum((d - np.exp(x @ A.T)) ** 2, -1) / sig**2 + 0.5 * np.sum(
+            x**2, -1
+        )
+
+    g = np.linspace(-6.0, 6.0, 801)
+    dx = g[1] - g[0]
+    X = np.stack(np.meshgrid(g, g, indexing="ij"), axis=-1)
+    log_p = -ham(X) - np.log(2 * np.pi)  # with the prior's normalization
+    log_z = logsumexp(log_p) + 2 * np.log(dx)
+    mean = np.einsum("ijk,ij->k", X, np.exp(log_p - log_z) * dx**2)
+    J = np.exp(A @ mean)[:, None] * A
+    Lam = np.eye(2) + J.T @ J / sig**2
+    quad = np.einsum("ijk,kl,ijl->ij", X - mean, Lam, X - mean)
+    log_det = np.linalg.slogdet(Lam)[1]
+    q = np.exp(-0.5 * quad + 0.5 * log_det - np.log(2 * np.pi)) * dx**2
+    log_w = -ham(X) + 0.5 * quad - 0.5 * log_det
+    elbo = np.sum(q * log_w)
+    half_var = 0.5 * np.sum(q * (log_w - elbo) ** 2)
+    assert_allclose(np.sum(q), 1.0, atol=1e-10)
+
+    forward = jft.Model(
+        lambda x: jnp.exp(jnp.asarray(A) @ x),
+        domain=jax.ShapeDtypeStruct((2,), jnp.float64),
+    )
+    likelihood = jft.Gaussian(
+        jnp.asarray(d),
+        noise_cov_inv=lambda x: x / sig**2,
+        noise_std_inv=lambda x: x / sig,
+    ).amend(forward)
+    L_inv_T = np.linalg.inv(np.linalg.cholesky(Lam)).T
+    res = (L_inv_T @ np.random.default_rng(0).standard_normal((2, n_pairs))).T
+    samples = _antithetic(mean, res, random.split(random.PRNGKey(0), n_pairs))
+    _, stats = jft.estimate_evidence_lower_bound(
+        likelihood,
+        samples,
+        2,
+        compute_all=True,
+        metric_jit=False,
+        output_directory=None,
+        verbose=False,
+    )
+
+    assert abs(stats["elbo_cv"] - elbo) < 3 * stats["elbo_cv_se"]
+    assert stats["elbo_cv_se"] < 0.1 * stats["mc_se"]
+    assert abs(stats["kl_gap"] - half_var) < 3 * stats["kl_gap_se"]
+    assert abs(stats["kl_gap"] - (log_z - elbo)) < 3 * stats["kl_gap_se"]
+    assert stats["kl_gap_se"] < 0.3 * stats["kl_gap"]
+    # Importance sampling recovers most of the gap.
+    assert abs(stats["log_evidence_is"] - log_z) < 0.3 * (log_z - elbo)
+
+
+@pmp("antithetic", [True, False])
+def test_elbo_log_weight_stats_against_direct_formulas(antithetic):
+    from scipy.special import logsumexp
+
+    log_w = np.random.default_rng(4).standard_normal(8)
+    stats = _elbo_module()._log_weight_stats(log_w, antithetic, 0.0)
+    units = log_w.reshape(-1, 2).mean(axis=1) if antithetic else log_w
+    assert_allclose(stats["elbo_cv"], np.mean(log_w))
+    assert_allclose(stats["elbo_cv_se"], np.std(units, ddof=1) / np.sqrt(units.size))
+    assert_allclose(stats["log_evidence_is"], logsumexp(log_w) - np.log(8))
+    w = np.exp(log_w)
+    assert_allclose(stats["is_ess"], w.sum() ** 2 / np.sum(w**2))
+    if not antithetic:
+        assert_allclose(stats["kl_gap"], 0.5 * np.var(log_w, ddof=1))
+    # Identical pair members are one draw each, not two.
+    paired = _elbo_module()._log_weight_stats(np.repeat(log_w, 2), True, 0.3)
+    assert_allclose(paired["kl_gap"], 0.5 * np.var(log_w, ddof=1))
+    se = np.std(log_w, ddof=1) / np.sqrt(8)
+    assert_allclose(paired["elbo_cv_se"], np.hypot(se, 0.3))
+
+
+def test_elbo_log_weights_warn_unless_samples_are_exact_pairs(monkeypatch):
+    likelihood, _, post_mean, _ = _wiener_filter()
+    res = np.random.default_rng(3).standard_normal((2, post_mean.size))
+    keys = random.split(random.PRNGKey(0), 2)
+    mgvi = _antithetic(post_mean, res, keys)
+    geovi_like = jft.Samples(
+        pos=mgvi.pos, samples=mgvi._samples.at[1].add(1e-3), keys=keys
+    )
+    no_keys = jft.Samples(pos=mgvi.pos, samples=mgvi._samples)
+    warnings = []
+    monkeypatch.setattr(_elbo_module().logger, "warning", warnings.append)
+    kw = dict(
+        n_eigenvalues=1,
+        compute_all=True,
+        metric_jit=False,
+        output_directory=None,
+        verbose=False,
+    )
+
+    jft.estimate_evidence_lower_bound(likelihood, mgvi, **kw)
+    assert warnings == []
+    for samples in (geovi_like, no_keys):
+        jft.estimate_evidence_lower_bound(likelihood, samples, **kw)
+        assert "linear (MGVI) samples" in warnings.pop()
