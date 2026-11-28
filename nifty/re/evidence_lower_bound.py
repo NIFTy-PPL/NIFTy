@@ -12,7 +12,7 @@ import jax.numpy as jnp
 import numpy as np
 import scipy.linalg as slg
 import scipy.sparse.linalg as ssl
-from jax.tree_util import tree_map
+from jax.tree_util import tree_leaves, tree_map
 
 from .evi import Samples, _parse_jit
 from .likelihood import Likelihood, _parse_point_estimates
@@ -1187,11 +1187,8 @@ def estimate_evidence_lower_bound(
     stats["elbo_std"] = elbo_std
     stats["elbo_se"] = elbo_se
     stats["mc_se"] = mc_se
-    residuals = np.stack(
-        [
-            _ravel(tree_map(lambda x: x[i], samples._samples))
-            for i in range(len(samples))
-        ]
+    residuals = (
+        _ravel(tree_map(lambda x: x[i], samples._samples)) for i in range(len(samples))
     )
     quad = np.array([np.vdot(r, metric_matvec(r)) for r in residuals])
     stats["sample_quality"] = float(np.mean(quad) / n_sampled_dofs)
@@ -1199,7 +1196,10 @@ def estimate_evidence_lower_bound(
     log_w = elbo_samples + 0.5 * (quad - n_sampled_dofs)
     if analytic_prior_term:  # elbo_samples hold the prior term's expectation
         log_w += prior_term - 0.5 * np.array([float(vdot(s, s)) for s in samples])
-    if not (antithetic and np.allclose(residuals[::2], -residuals[1::2])):
+    exact_pairs = antithetic and all(
+        jnp.allclose(x[::2], -x[1::2]) for x in tree_leaves(samples._samples)
+    )
+    if not exact_pairs:
         logger.warning(
             "elbo_cv, kl_gap and log_evidence_is assume linear (MGVI) samples. "
             "These samples are not exact antithetic pairs (geoVI, or no pair "

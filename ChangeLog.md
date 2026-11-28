@@ -25,8 +25,8 @@ Change categories:
     `elbo_cv`, which is exact with zero spread for a Wiener filter and has a
     much smaller standard error than `elbo_mean` for near-Gaussian
     posteriors, the variational-gap estimate `kl_gap` = ½ Var(log w), the
-    importance-sampled evidence `log_evidence_is` and its effective sample
-    size `is_ess`, each with a standard error over antithetic pairs.
+    importance-sampled evidence `log_evidence_is`, each with a standard error
+    over antithetic pairs, and the effective sample size `is_ess`.
 - Changes
   - Consolidate the public Lanczos and stochastic log-determinant routines with
     the SLQ implementation used by the ELBO estimator so all entry points share

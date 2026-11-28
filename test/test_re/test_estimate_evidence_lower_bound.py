@@ -1541,6 +1541,9 @@ def test_elbo_log_weight_stats_against_direct_formulas(antithetic):
     assert_allclose(stats["log_evidence_is"], logsumexp(log_w) - np.log(8))
     w = np.exp(log_w)
     assert_allclose(stats["is_ess"], w.sum() ** 2 / np.sum(w**2))
+    wu = w.reshape(-1, 2).mean(axis=1) if antithetic else w
+    is_se = np.std(wu, ddof=1) / np.sqrt(wu.size) / w.mean()  # delta method
+    assert_allclose(stats["log_evidence_is_se"], is_se)
     if not antithetic:
         assert_allclose(stats["kl_gap"], 0.5 * np.var(log_w, ddof=1))
     # Identical pair members are one draw each, not two.
@@ -1548,6 +1551,8 @@ def test_elbo_log_weight_stats_against_direct_formulas(antithetic):
     assert_allclose(paired["kl_gap"], 0.5 * np.var(log_w, ddof=1))
     se = np.std(log_w, ddof=1) / np.sqrt(8)
     assert_allclose(paired["elbo_cv_se"], np.hypot(se, 0.3))
+    is_se = np.std(w, ddof=1) / np.sqrt(8) / w.mean()
+    assert_allclose(paired["log_evidence_is_se"], np.hypot(is_se, 0.3))
 
 
 def test_elbo_log_weights_warn_unless_samples_are_exact_pairs(monkeypatch):
