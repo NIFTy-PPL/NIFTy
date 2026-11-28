@@ -307,6 +307,18 @@ def test_elbo_save_and_resume(tmp_path):
     assert np.allclose(elbo_a, elbo_b)
 
 
+@pmp("compute_all", [False, True])
+def test_elbo_saves_nothing_by_default(tmp_path, monkeypatch, compute_all):
+    likelihood, samples = _make_simple_likelihood_and_samples(seed=1, dim=3)
+    monkeypatch.chdir(tmp_path)
+
+    jft.estimate_evidence_lower_bound(
+        likelihood, samples, 1, compute_all=compute_all, metric_jit=False
+    )
+
+    assert list(tmp_path.iterdir()) == []
+
+
 def test_elbo_compute_all_saves_all_eigenvalues(tmp_path):
     likelihood, samples = _make_simple_likelihood_and_samples(seed=1, dim=3)
     output_directory = tmp_path / "all"
@@ -808,7 +820,9 @@ def _make_complex_likelihood_and_samples(
             rng.normal(size=(n_real, n_latent)) / np.sqrt(n_latent), dtype=rdtype
         )
         likelihood = (
-            jft.Gaussian(jnp.zeros(n_real, dtype=rdtype)).amend(lambda p: B @ p["x"], domain=dom)
+            jft.Gaussian(jnp.zeros(n_real, dtype=rdtype)).amend(
+                lambda p: B @ p["x"], domain=dom
+            )
             + likelihood
         )
     pos = jft.Vector({"x": jnp.zeros(n_latent, dtype=rdtype)})
