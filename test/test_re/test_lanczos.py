@@ -334,6 +334,29 @@ def test_radau_lower_endpoint_and_gauss_bracket_each_probe(f, shift):
         assert lower < exact < gauss <= upper
 
 
+def test_radau_is_exact_when_its_nodes_are_the_spectrum():
+    # Five distinct eigenvalues including lam_min: the 5-node Radau rule with a
+    # node fixed at lam_min reproduces the spectral measure exactly.
+    rng = np.random.default_rng(1)
+    spectrum = np.repeat([1.0, 2.0, 3.0, 5.0, 8.0], 8)
+    n = spectrum.size
+    q, _ = np.linalg.qr(rng.standard_normal((n, n)))
+    matrix = (q * spectrum) @ q.T
+    z = rng.choice([-1.0, 1.0], n)
+    alpha, off, _ = _lanczos_tridiag(
+        jnp.asarray(z / np.sqrt(n)),
+        lambda v: jnp.asarray(matrix) @ v,
+        order=5,
+        eps=1e-12,
+        reorth_mode=2,
+        reorth_k=6,
+    )
+    kw = dict(clip_eigs=True, eig_clip=1e-300, clip_eigs_max=None, nan_to_num=False)
+    exact = z @ ((q * np.log(spectrum)) @ q.T) @ z
+    radau = n * float(_radau_unit(alpha, off, 1.0, jnp.log, eps=1e-12, **kw))
+    assert_allclose(radau, exact, rtol=1e-10)
+
+
 def test_slq_radau_is_opt_in_without_an_extra_lanczos_pass():
     matrix = jnp.diag(jnp.array([1.25, 2.0, 3.5]))
 

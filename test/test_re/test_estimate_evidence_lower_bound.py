@@ -520,7 +520,8 @@ def test_elbo_slq_jit_matches_eager():
     )
 
 
-def test_elbo_rejects_nonfinite_radau_result(monkeypatch):
+@pmp("radau_hi", [jnp.nan, 1.0])
+def test_elbo_rejects_nonfinite_lower_radau_result(monkeypatch, radau_hi):
     likelihood, samples = _make_linear_likelihood_and_samples(np.diag([2.0, 1.0]))
     elbo_module = importlib.import_module("nifty.re.evidence_lower_bound")
 
@@ -529,7 +530,7 @@ def test_elbo_rejects_nonfinite_radau_result(monkeypatch):
             "estimate": jnp.asarray(0.0),
             "stochastic_se": jnp.asarray(1.0),
             "radau_lo": jnp.asarray(jnp.nan),
-            "radau_hi": jnp.asarray(jnp.nan),
+            "radau_hi": jnp.asarray(radau_hi),
         }
 
     monkeypatch.setattr(elbo_module, "_slq_gauss_radau", nonfinite_radau)
@@ -548,6 +549,38 @@ def test_elbo_rejects_nonfinite_radau_result(monkeypatch):
             output_directory=None,
             verbose=False,
         )
+
+
+def test_elbo_radau_tolerates_nonfinite_upper_endpoint(monkeypatch):
+    likelihood, samples = _make_linear_likelihood_and_samples(np.diag([2.0, 1.0]))
+    elbo_module = importlib.import_module("nifty.re.evidence_lower_bound")
+
+    def upper_nan_radau(*args, **kwargs):
+        return {
+            "estimate": jnp.asarray(1.0),
+            "stochastic_se": jnp.asarray(0.0),
+            "radau_lo": jnp.asarray(0.5),
+            "radau_hi": jnp.asarray(jnp.nan),
+        }
+
+    monkeypatch.setattr(elbo_module, "_slq_gauss_radau", upper_nan_radau)
+    _, stats = jft.estimate_evidence_lower_bound(
+        likelihood,
+        samples,
+        1,
+        trace_log_method="slq",
+        trace_log_space="signal",
+        slq_order=2,
+        slq_num_samples=2,
+        slq_key=0,
+        use_radau_as_bound=True,
+        metric_jit=False,
+        output_directory=None,
+        verbose=False,
+    )
+
+    assert_allclose(stats["upper_error"], 0.25)
+    assert np.isfinite(stats["elbo_up"])
 
 
 def test_elbo_trace_log_slq_vs_exact_lognormal():

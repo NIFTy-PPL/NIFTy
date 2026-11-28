@@ -652,9 +652,9 @@ def estimate_evidence_lower_bound(
           If `analytic_prior_term=True`, an additional term from the SLQ
           standard error of the trace-inverse estimate is included.
         - `upper_error`: half the gap between the Gauss and the lower-endpoint
-          Radau estimates of the remaining trace-log, i.e. how much the
-          trace-log term can raise the ELBO above `elbo_mean`. Zero unless
-          `use_radau_as_bound=True`.
+          Radau estimates of the remaining trace-log. It bounds the quadrature
+          error of that remainder only, not its stochastic (Hutchinson) error.
+          Zero unless `use_radau_as_bound=True`.
         - `trace_inv_exact`, `trace_inv_slq`, `trace_inv_const`, `trace_inv_se`,
           `trace_inv_total`, `prior_mean_sq`, `prior_term`: returned when
           `analytic_prior_term=True`.
@@ -967,13 +967,14 @@ def estimate_evidence_lower_bound(
             if use_radau_as_bound:
                 lo = float(np.asarray(slq_out["radau_lo"]))
                 hi = float(np.asarray(slq_out["radau_hi"]))
-                if not np.isfinite(lo) or not np.isfinite(hi):
+                # Only the lower endpoint feeds a bound; a NaN upper one stays a
+                # diagnostic, e.g. when eigsh stops inside a repeated eigenvalue.
+                if not np.isfinite(lo):
                     raise ValueError(
                         "Gauss-Radau quadrature failed because an endpoint is "
                         "too close to the Lanczos spectrum."
                     )
-                tail_lo = min(lo, hi)
-                tail_hi = max(lo, hi)
+                tail_lo, tail_hi = lo, hi
             if verbose:
                 logger.info(
                     f"\nTrace-log exact contribution: {exact_log:.4e}; "
