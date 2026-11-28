@@ -394,11 +394,12 @@ def test_nifty_vcgaussian_vs_niftyre_vcgaussian_consistency(seed, iscomplex):
     def random_jft_ift_field(key):
         inp = jft.random_like(key, shapewithdtype_from_domain(op.domain))
         inp_nft = ift.MultiField(
-            op.domain, tree_map(
+            op.domain,
+            tree_map(
                 ift.Field,
                 op.domain.values(),
                 tuple(np.array(v) for v in inp.values()),
-            )
+            ),
         )
         return inp, inp_nft
 
@@ -520,3 +521,34 @@ def test_variable_covariance_rejects_broadcast_scale(lh, fisher):
 
     full = lh.amend(lambda x: (jnp.zeros(n), jnp.broadcast_to(jnp.exp(x), (n,))))
     assert_allclose(full.metric(x, 1.0), fisher)
+
+
+@pmp("axis", (-1, 0))
+@pmp("sizes", ((4,), (4, 5)))
+def test_categorical_metric_vs_hessian(sizes, axis):
+    # ift/nifty#469: the Fisher metric in logits is the Hessian of the energy,
+    # block-diagonal over data points
+    n_cls = 3
+    keys = random.split(random.PRNGKey(42), 2 * len(sizes))
+    logits = [1.5 * random.normal(k, (n, n_cls)) for k, n in zip(keys[::2], sizes)]
+    data = [random.randint(k, (n, 1), 0, n_cls) for k, n in zip(keys[1::2], sizes)]
+    if axis == 0:
+        logits, data = [x.T for x in logits], [d.T for d in data]
+    if len(sizes) == 1:
+        logits, data = logits[0], data[0]
+    else:
+        logits, data = jft.Vector(dict(zip("ab", logits))), jft.Vector(
+            dict(zip("ab", data))
+        )
+    lh = jft.Categorical(data, axis=axis)
+
+    flat, unravel = jax.flatten_util.ravel_pytree(logits)
+    hess = jax.hessian(lambda x: lh.energy(unravel(x)))(flat)
+
+    def as_matrix(f):
+        col = lambda e: jax.flatten_util.ravel_pytree(f(logits, unravel(e)))[0]
+        return jax.vmap(col, out_axes=1)(jnp.eye(flat.size))
+
+    lsm = as_matrix(lh.left_sqrt_metric)
+    assert_allclose(as_matrix(lh.metric), hess, rtol=0, atol=1e-14)
+    assert_allclose(lsm @ lsm.T, hess, rtol=0, atol=1e-14)
