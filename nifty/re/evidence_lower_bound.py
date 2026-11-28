@@ -607,7 +607,8 @@ def estimate_evidence_lower_bound(
         upper spectral endpoint. The result is not guaranteed to be a rigorous
         bound for arbitrary `f` (including log/log1p) unless the corresponding
         conditions for Gauss–Radau bounds are met. Default is False, in which
-        case the one-sigma SLQ standard error is used.
+        case `lower_error` is zero for SLQ. The SLQ standard error enters
+        `elbo_se` either way.
     slq_jit : bool
         If True, JIT-compile the SLQ computation. This closes over `A`, `f`,
         `order`, and `num_samples` so they are treated as static. Compilation
@@ -654,17 +655,37 @@ def estimate_evidence_lower_bound(
           the metric eigenvalues that were not computed are taken as 1
           (0 for the data-space operator), which overestimates the ELBO; only
           `elbo_lw` accounts for them.
-        - `elbo_std`: standard deviation of the ELBO samples (sampling spread).
-        - `elbo_se`: standard error of the ELBO mean (`elbo_std / sqrt(n_samples)`).
-        - `elbo_up`: `elbo_mean + elbo_std` (one-sigma upper envelope).
-        - `elbo_lw`: `elbo_mean - elbo_std - lower_error` (one-sigma lower estimate).
-        - `lower_error`: estimate of the residual trace-log uncertainty.
-          For `trace_log_method="eigsh"` this is the legacy lower-bound term
-          based on the smallest computed eigenvalue. For `trace_log_method="slq"`
-          it is a one-sigma stochastic uncertainty based on the SLQ standard
-          error of the remaining trace-log, not a rigorous bound.
-          If `analytic_prior_term=True`, an additional term from the SLQ
-          standard error of the trace-inverse estimate is included.
+        - `elbo_std`: standard deviation of the ELBO samples. This is the
+          spread of the energy under the approximate posterior (about
+          `sqrt(N/2)` for a quadratic energy), not an error of `elbo_mean`.
+        - `mc_se`: Monte Carlo standard error of `elbo_mean`. If the samples
+          are antithetic pairs, i.e. `samples.keys` holds one key per pair and
+          the members of a pair are adjacent as produced by `optimize_kl`,
+          it is the standard error of the pair means; otherwise
+          `elbo_std / sqrt(n_samples)`. NaN for a single pair or sample.
+        - `elbo_se`: total standard error of `elbo_mean`,
+          `sqrt(mc_se**2 + slq_se**2)`, where `slq_se` (also returned) is the SLQ standard
+          error of the ELBO's trace terms: `trace_log_se / 2`, or with
+          `analytic_prior_term=True` the error of
+          `(trace-log + trace-inverse) / 2` over the shared probes (smaller
+          than the sum of both errors, as the two are anti-correlated). It is
+          zero without an SLQ remainder. Use `elbo_se` to propagate errors
+          into Bayes factors.
+        - `elbo_up`: `elbo_mean + elbo_se`.
+        - `elbo_lw`: `elbo_mean - elbo_se - lower_error`.
+        - `lower_error`: deterministic correction towards lower values. For
+          `trace_log_method="eigsh"` this is the legacy lower-bound term
+          based on the smallest computed eigenvalue. For
+          `trace_log_method="slq"` it is zero, or the Radau term if
+          `use_radau_as_bound=True`; the SLQ standard errors are part of
+          `elbo_se`.
+        - `sample_quality`: mean of `r^T Lambda r / N` over the sample
+          residuals `r`, with the metric `Lambda` at `samples.pos` and `N`
+          the number of sampled (not point-estimated) dofs. It is 1 in expectation for exact samples of
+          `N(0, Lambda^{-1})`. For a quadratic energy, `elbo_mean` is off by
+          `N / 2 * (1 - sample_quality)` from the ELBO of exact samples, so
+          values far from 1 flag under-converged sampling (e.g. truncated
+          CG). The variational gap KL(q||p) is not part of any error above.
         - `trace_inv_exact`, `trace_inv_slq`, `trace_inv_const`, `trace_inv_se`,
           `trace_inv_total`, `prior_mean_sq`, `prior_term`: returned when
           `analytic_prior_term=True`.
@@ -859,6 +880,7 @@ def estimate_evidence_lower_bound(
     exact_log = np.sum(log_eigenvalues)
     slq_remainder = 0.0
     slq_remainder_se = 0.0
+    slq_elbo_se = 0.0
 
     tail_lo = None
     tail_hi = None
@@ -952,7 +974,10 @@ def estimate_evidence_lower_bound(
             extra_fns = None
             if analytic_prior_term:
                 inv_shift = float(use_data_space)
-                extra_fns = {"inv": lambda x: 1.0 / (inv_shift + x) - 1.0}
+                inv_f = lambda x: 1.0 / (inv_shift + x) - 1.0
+                # Both terms enter the ELBO with -1/2 and are anti-correlated
+                # over the shared probes: take the error of their sum per probe.
+                extra_fns = {"inv": inv_f, "elbo": lambda x: log_f(x) + inv_f(x)}
 
             slq_call_kwargs = dict(
                 n=op_size,
@@ -982,6 +1007,7 @@ def estimate_evidence_lower_bound(
                 slq_out = _call_slq(slq_key, deflate)
             slq_remainder = float(np.asarray(slq_out["estimate"]))
             slq_remainder_se = float(np.asarray(slq_out["stochastic_se"]))
+            slq_elbo_se = 0.5 * slq_remainder_se
             if analytic_prior_term:
                 centered_inv_remainder = float(
                     np.asarray(slq_out["extra_inv_estimate"])
@@ -990,6 +1016,7 @@ def estimate_evidence_lower_bound(
                     n_relevant_dofs - log_eigenvalues.size + centered_inv_remainder
                 )
                 trace_inv_remainder_se = float(np.asarray(slq_out["extra_inv_se"]))
+                slq_elbo_se = 0.5 * float(np.asarray(slq_out["extra_elbo_se"]))
             if use_radau_as_bound:
                 lo = float(np.asarray(slq_out["radau_lo"]))
                 hi = float(np.asarray(slq_out["radau_hi"]))
@@ -1009,15 +1036,11 @@ def estimate_evidence_lower_bound(
         tr_log_lat_cov = -0.5 * (exact_log + slq_remainder)
         if use_radau_as_bound and tail_hi is not None:
             tr_log_lat_cov_lower = 0.5 * max(0.0, tail_hi - slq_remainder)
-        else:
-            tr_log_lat_cov_lower = 0.5 * slq_remainder_se
     trace_inv_total = 0.0
     prior_term = 0.0
     if analytic_prior_term:
         trace_inv_total = trace_inv_exact + trace_inv_remainder + trace_inv_const
         prior_term = 0.5 * (trace_inv_total + prior_mean_sq)
-        if trace_inv_remainder_se > 0.0:
-            tr_log_lat_cov_lower += 0.5 * trace_inv_remainder_se
     posterior_contribution = tr_log_lat_cov + 0.5 * n_sampled_dofs
     sample_energy = likelihood if analytic_prior_term else hamiltonian
     elbo_samples = np.array(
@@ -1054,9 +1077,15 @@ def estimate_evidence_lower_bound(
             stats["trace_log_total_hi"] = float(exact_log + tail_hi)
     elbo_mean = np.mean(elbo_samples)
     elbo_std = np.std(elbo_samples, ddof=1)
-    elbo_se = elbo_std / np.sqrt(len(samples)) if len(samples) > 0 else 0.0
-    elbo_up = elbo_mean + elbo_std
-    elbo_lw = elbo_mean - elbo_std - stats["lower_error"]
+    # `optimize_kl` stores antithetic samples as adjacent (+, -) pairs with one
+    # key per pair; the two members are correlated, so average them first.
+    antithetic = samples.keys is not None and 2 * len(samples.keys) == len(samples)
+    mc_draws = elbo_samples.reshape(-1, 2).mean(axis=1) if antithetic else elbo_samples
+    mc_se = np.std(mc_draws, ddof=1) / np.sqrt(len(mc_draws))
+    elbo_se = np.sqrt(mc_se**2 + slq_elbo_se**2)
+    stats["slq_se"] = slq_elbo_se
+    elbo_up = elbo_mean + elbo_se
+    elbo_lw = elbo_mean - elbo_se - stats["lower_error"]
     stats["elbo_lw"], stats["elbo_mean"], stats["elbo_up"] = (
         elbo_lw,
         elbo_mean,
@@ -1064,6 +1093,13 @@ def estimate_evidence_lower_bound(
     )
     stats["elbo_std"] = elbo_std
     stats["elbo_se"] = elbo_se
+    stats["mc_se"] = mc_se
+    residuals = (
+        _ravel(tree_map(lambda x: x[i], samples._samples)) for i in range(len(samples))
+    )
+    stats["sample_quality"] = float(
+        np.mean([np.vdot(r, metric_matvec(r)) for r in residuals]) / n_sampled_dofs
+    )
     if verbose:
         trace_msg = (
             f"\nTrace-log decomposition (in log units)"
@@ -1098,7 +1134,9 @@ def estimate_evidence_lower_bound(
             f"\nELBO decomposition (in log units)"
             f"\nELBO mean : {elbo_mean:.4e} (lower: {elbo_lw:.4e}, "
             f"upper: {elbo_up:.4e})"
-            f"\nELBO std  : {elbo_std:.4e}"
+            f"\nELBO se   : {elbo_se:.4e} (Monte Carlo: {mc_se:.4e})"
+            f"\nH spread  : {elbo_std:.4e} (posterior std of the energy)"
+            f"\nSample quality <r^T Lambda r>/N: {stats['sample_quality']:.4f}"
         )
         logger.info(s)
 
