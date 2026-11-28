@@ -24,12 +24,15 @@ Change categories:
   - Require at least two Hutchinson probes when an SLQ remainder is estimated,
     validate resumed eigenpairs against the selected operator space, and reject
     SLQ-only options in eigsh mode.
-  - With `use_radau_as_bound=True`, the SLQ `lower_error` keeps only the
-    stochastic standard error, and the new `upper_error`, half the gap between
-    the Gauss and the lower-endpoint Radau estimate of the remaining trace-log,
-    widens `elbo_up`. For log and log1p, Gauss quadrature over-estimates the
-    trace-log and thus already biases the ELBO low; before, the upper-endpoint
-    Radau term widened that side instead.
+  - With `use_radau_as_bound=True`, the SLQ `lower_error` no longer contains a
+    Radau term for the trace-log, and the new `upper_error`, half the gap
+    between the Gauss and the lower-endpoint Radau estimate of the remaining
+    trace-log, widens `elbo_up`. For log and log1p, Gauss quadrature
+    over-estimates the trace-log and thus already biases the ELBO low; before,
+    the upper-endpoint Radau term widened that side instead. With
+    `analytic_prior_term=True`, Gauss under-estimates the trace of the inverse
+    covariance, so `lower_error` now includes half the gap to its
+    lower-endpoint Radau estimate.
 - Breaking changes
   - Change saved ELBO eigensystem filenames from
     `{prefix}_eigenvalues.npy` and `{prefix}_eigenvectors.npy` to

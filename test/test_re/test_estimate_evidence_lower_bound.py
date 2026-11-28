@@ -847,6 +847,38 @@ def test_elbo_radau_widens_only_the_upper_side():
     assert radau["elbo_mean"] + true_shift <= radau["elbo_up"]
 
 
+@pmp("space", ["signal", "data"])
+def test_elbo_radau_bounds_the_analytic_prior_term(space):
+    # Gauss under-estimates the trace of the inverse, biasing the ELBO high.
+    response = np.diag([3.0, 2.0, 1.5, 1.0, 0.5, 0.25])
+    likelihood, samples = _make_linear_likelihood_and_samples(response)
+    _, stats = jft.estimate_evidence_lower_bound(
+        likelihood,
+        samples,
+        1,
+        trace_log_method="slq",
+        trace_log_space=space,
+        slq_order=2,
+        slq_num_samples=3,
+        slq_key=0,
+        analytic_prior_term=True,
+        use_radau_as_bound=True,
+        metric_jit=False,
+        output_directory=None,
+        verbose=False,
+    )
+
+    remaining = 1.0 + np.diag(response)[1:] ** 2
+    true_elbo = (
+        stats["elbo_mean"]
+        - 0.5 * (np.sum(np.log(remaining)) - stats["trace_log_slq"])
+        - 0.5 * (np.sum(1.0 / remaining) - stats["trace_inv_slq"])
+    )
+    assert_allclose(true_elbo, -1.4582, atol=1e-4)
+    assert stats["elbo_mean"] > true_elbo
+    assert stats["elbo_lw"] <= true_elbo <= stats["elbo_up"]
+
+
 def test_elbo_radau_requires_exact_upper_endpoint():
     likelihood, samples = _make_linear_likelihood_and_samples(np.diag([2.0, 1.0]))
     with pytest.raises(ValueError, match="at least one exact eigenvalue"):

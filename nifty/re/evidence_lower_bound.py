@@ -604,6 +604,9 @@ def estimate_evidence_lower_bound(
         quadratic form and Radau with the lower endpoint under-estimates it
         (Golub–Meurant), so the Gauss SLQ estimate already makes the ELBO
         conservative and only the upper side needs a deterministic envelope.
+        With `analytic_prior_term=True`, the trace of the inverse goes the
+        other way (Gauss under-, Radau over-estimates), so half that gap is
+        added to `lower_error`.
         These per-probe bounds are rigorous in exact arithmetic, given that
         the spectrum of the deflated operator lies within the endpoints. The
         lower endpoint is 1 in signal space and 0 in data space; the upper one
@@ -650,7 +653,9 @@ def estimate_evidence_lower_bound(
           it is a one-sigma stochastic uncertainty based on the SLQ standard
           error of the remaining trace-log, not a rigorous bound.
           If `analytic_prior_term=True`, an additional term from the SLQ
-          standard error of the trace-inverse estimate is included.
+          standard error of the trace-inverse estimate is included, and with
+          `use_radau_as_bound=True` also half the gap between the
+          lower-endpoint Radau and the Gauss estimate of that trace.
         - `upper_error`: half the gap between the Gauss and the lower-endpoint
           Radau estimates of the remaining trace-log. It bounds the quadrature
           error of that remainder only, not its stochastic (Hutchinson) error.
@@ -840,6 +845,7 @@ def estimate_evidence_lower_bound(
     trace_inv_exact = 0.0
     trace_inv_remainder = 0.0
     trace_inv_remainder_se = 0.0
+    trace_inv_radau_gap = 0.0
     trace_inv_const = float(metric_size - n_relevant_dofs)
     prior_mean_sq = 0.0
 
@@ -969,12 +975,20 @@ def estimate_evidence_lower_bound(
                 hi = float(np.asarray(slq_out["radau_hi"]))
                 # Only the lower endpoint feeds a bound; a NaN upper one stays a
                 # diagnostic, e.g. when eigsh stops inside a repeated eigenvalue.
-                if not np.isfinite(lo):
+                inv_lo = (
+                    float(np.asarray(slq_out["extra_inv_radau_lo"]))
+                    if analytic_prior_term
+                    else 0.0
+                )
+                if not (np.isfinite(lo) and np.isfinite(inv_lo)):
                     raise ValueError(
                         "Gauss-Radau quadrature failed because an endpoint is "
                         "too close to the Lanczos spectrum."
                     )
                 tail_lo, tail_hi = lo, hi
+                if analytic_prior_term:
+                    # For 1/x, Gauss under- and Radau(λ_min) over-estimates.
+                    trace_inv_radau_gap = max(0.0, inv_lo - centered_inv_remainder)
             if verbose:
                 logger.info(
                     f"\nTrace-log exact contribution: {exact_log:.4e}; "
@@ -994,6 +1008,7 @@ def estimate_evidence_lower_bound(
         prior_term = 0.5 * (trace_inv_total + prior_mean_sq)
         if trace_inv_remainder_se > 0.0:
             tr_log_lat_cov_lower += 0.5 * trace_inv_remainder_se
+        tr_log_lat_cov_lower += 0.5 * trace_inv_radau_gap
     posterior_contribution = tr_log_lat_cov + 0.5 * metric_size
     sample_energy = likelihood if analytic_prior_term else hamiltonian
     elbo_samples = np.array(

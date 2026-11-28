@@ -535,8 +535,9 @@ def _slq_gauss_radau(
     extra_fns:
         Optional dict of additional scalar functions evaluated with the same
         Lanczos tridiagonals. These are reported via
-        `extra_{name}_estimate` and `extra_{name}_se` in the output and use
-        Gauss quadrature only (no Radau diagnostics).
+        `extra_{name}_estimate` and `extra_{name}_se` in the output. With
+        `compute_radau`, the lower-endpoint Radau estimate is also reported
+        as `extra_{name}_radau_lo`.
     compute_radau:
         Whether to compute two-endpoint Gauss-Radau diagnostics. This requires
         both `lam_min` and `lam_max`. If False, only the Gauss estimate and
@@ -554,7 +555,8 @@ def _slq_gauss_radau(
     - "stochastic_se" / "gauss_se": standard error of the Hutchinson estimator
     - For each entry in extra_fns: "extra_{name}_estimate", "extra_{name}_se"
     - If Radau diagnostics are requested:
-        "radau_lo", "radau_hi", "quadrature_width"
+        "radau_lo", "radau_hi", "quadrature_width", and
+        "extra_{name}_radau_lo" for each entry in extra_fns
 
     Robustness knobs
     ----------------
@@ -660,17 +662,22 @@ def _slq_gauss_radau(
             nan_to_num=nan_to_num,
         )
 
-    def radau_one(alpha, off, mu):
-        return _radau_unit(
-            alpha,
-            off,
-            mu,
-            f,
-            eps=eps,
-            clip_eigs=clip_eigs,
-            eig_clip=eig_clip,
-            clip_eigs_max=clip_eigs_max,
-            nan_to_num=nan_to_num,
+    def radau_one(alpha, off, mu, fns):
+        return jnp.stack(
+            [
+                _radau_unit(
+                    alpha,
+                    off,
+                    mu,
+                    fn,
+                    eps=eps,
+                    clip_eigs=clip_eigs,
+                    eig_clip=eig_clip,
+                    clip_eigs_max=clip_eigs_max,
+                    nan_to_num=nan_to_num,
+                )
+                for fn in fns
+            ]
         )
 
     def make_batch_probes(batch_key: Array, bsz: int) -> Tuple[Array, Array]:
@@ -689,8 +696,9 @@ def _slq_gauss_radau(
         alpha, off, _ = cmap(one_probe)(probes)
         return alpha, off, norm2
 
-    def update_radau(state, alpha, off, norm2, endpoint):
-        values = cmap(lambda a, o: radau_one(a, o, endpoint))(alpha, off) * norm2
+    def update_radau(state, alpha, off, norm2, endpoint, fns):
+        values = cmap(lambda a, o: radau_one(a, o, endpoint, fns))(alpha, off)
+        values = values * norm2[:, None]
         return _welford_merge(state, _welford_from_samples(values))
 
     def process_first_pass(carry, batch_key, bsz):
@@ -701,8 +709,8 @@ def _slq_gauss_radau(
         ga_state = _welford_merge(ga_state, _welford_from_samples(gauss_values))
 
         if compute_radau:
-            lo_state = update_radau(lo_state, alpha, off, norm2, mu_lo)
-            hi_state = update_radau(hi_state, alpha, off, norm2, mu_hi)
+            lo_state = update_radau(lo_state, alpha, off, norm2, mu_lo, fns_all)
+            hi_state = update_radau(hi_state, alpha, off, norm2, mu_hi, (f,))
 
         return ga_state, lo_state, hi_state
 
@@ -714,11 +722,10 @@ def _slq_gauss_radau(
     def batch_body(carry, batch_key):
         return process_first_pass(carry, batch_key, B), None
 
-    empty_scalar_state = _welford_init(dtype)
     carry0 = (
         _welford_init(dtype, shape=(len(fns_all),)),
-        empty_scalar_state,
-        empty_scalar_state,
+        _welford_init(dtype, shape=(len(fns_all),)),
+        _welford_init(dtype, shape=(1,)),
     )
     carry, _ = lax.scan(batch_body, carry0, batch_keys)
     if rem > 0:
@@ -745,9 +752,11 @@ def _slq_gauss_radau(
     if compute_radau:
         lm, _, _ = _welford_finalize(*lo_state)
         hm, _, _ = _welford_finalize(*hi_state)
-        out["radau_lo"] = lm
-        out["radau_hi"] = hm
-        out["quadrature_width"] = jnp.abs(hm - lm)
+        out["radau_lo"] = lm[0]
+        out["radau_hi"] = hm[0]
+        out["quadrature_width"] = jnp.abs(hm[0] - lm[0])
+        for idx, name in enumerate(extra_names, start=1):
+            out[f"extra_{name}_radau_lo"] = lm[idx]
         out["lam_min"] = mu_lo
         out["lam_max"] = mu_hi
 

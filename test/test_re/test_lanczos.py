@@ -357,6 +357,27 @@ def test_radau_is_exact_when_its_nodes_are_the_spectrum():
     assert_allclose(radau, exact, rtol=1e-10)
 
 
+def test_slq_reports_exact_lower_radau_for_extra_functions():
+    # Rademacher probes on a diagonal matrix see the exact trace, and the
+    # 5-node Radau rule at lam_min is exact for five distinct eigenvalues.
+    spectrum = jnp.repeat(jnp.array([1.0, 2.0, 3.0, 5.0, 8.0]), 8)
+    result = _slq_gauss_radau(
+        jnp.diag(spectrum),
+        jnp.log,
+        5,
+        num_samples=3,
+        key=random.PRNGKey(0),
+        lam_min=1.0,
+        lam_max=10.0,
+        extra_fns={"inv": lambda x: 1.0 / x},
+        compute_radau=True,
+        reorthogonalize="full",
+    )
+
+    assert_allclose(result["radau_lo"], jnp.sum(jnp.log(spectrum)), rtol=1e-10)
+    assert_allclose(result["extra_inv_radau_lo"], jnp.sum(1.0 / spectrum), rtol=1e-10)
+
+
 def test_slq_radau_is_opt_in_without_an_extra_lanczos_pass():
     matrix = jnp.diag(jnp.array([1.25, 2.0, 3.5]))
 
