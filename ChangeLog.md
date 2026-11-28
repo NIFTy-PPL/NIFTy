@@ -34,7 +34,8 @@ Change categories:
     covariance, so `lower_error` now includes half the gap to its
     lower-endpoint Radau estimate. A non-finite upper-endpoint Radau estimate
     no longer raises, and in signal space the lower endpoint sits just below 1
-    so that a multiple eigenvalue 1 no longer makes the quadrature fail.
+    so that a multiple eigenvalue 1 no longer makes the quadrature fail (in
+    float64; in float32 the step rounds away).
 - Breaking changes
   - Change saved ELBO eigensystem filenames from
     `{prefix}_eigenvalues.npy` and `{prefix}_eigenvectors.npy` to
