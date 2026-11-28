@@ -13,6 +13,8 @@ import pytest
 from jax.tree_util import tree_map
 from numpy.testing import assert_allclose
 
+from nifty.re.evi import concatenate_zip
+
 import nifty.cl as ift
 import nifty.re as jft
 
@@ -1286,7 +1288,7 @@ def _wiener_filter(*, n=30, m=20, seed=1):
 def _antithetic(pos, residuals, keys):
     """Adjacent (+, -) pairs with one key per pair, as `optimize_kl` stores them."""
     residuals = jnp.asarray(residuals)
-    zipped = jnp.stack((residuals, -residuals), axis=1).reshape(-1, pos.size)
+    zipped = concatenate_zip(residuals, -residuals)
     return jft.Samples(pos=jnp.asarray(pos), samples=zipped, keys=keys)
 
 
@@ -1319,7 +1321,8 @@ def test_elbo_mc_se_matches_spread_over_repeated_runs():
     expected = np.sqrt(n / 2 / n_pairs)
     spread = np.std(means, ddof=1)
     assert_allclose(spread, expected, rtol=0.2)
-    assert_allclose(np.mean(mc_ses), expected, rtol=0.1)
+    # rms, as the mean of the std of a few pair means is biased low
+    assert_allclose(np.sqrt(np.mean(np.square(mc_ses))), expected, rtol=0.1)
     # Treating the 2 n_pairs members as independent is too small by sqrt(2).
     assert np.mean(iid_ses) < 0.8 * spread
 
@@ -1345,17 +1348,23 @@ def test_elbo_mc_se_without_pair_keys_treats_samples_as_independent():
     assert_allclose(stats["mc_se"], np.std(elbo, ddof=1) / np.sqrt(6))
 
 
-@pmp("maxiter", [3, 10])
-def test_elbo_sample_quality_predicts_truncated_cg_bias(maxiter):
+def test_elbo_sample_quality_predicts_truncated_cg_bias():
     n, n_pairs = 30, 4
     likelihood, Lam, post_mean, log_z = _wiener_filter(n=n)
     keys = random.split(random.PRNGKey(11), n_pairs)
-    res = [
-        jft.draw_linear_residual(
-            likelihood, jnp.asarray(post_mean), k, cg_kwargs=dict(maxiter=maxiter)
-        )[0]
-        for k in keys
-    ]
+
+    def draw(cg_kwargs):
+        pos = jnp.asarray(post_mean)
+        return [
+            jft.draw_linear_residual(likelihood, pos, k, cg_kwargs=cg_kwargs)[0]
+            for k in keys
+        ]
+
+    def quality_of(res):
+        res = np.asarray(res)
+        return np.mean(np.einsum("ij,jk,ik->i", res, Lam, res)) / n
+
+    res = draw(dict(maxiter=1))
     samples = _antithetic(post_mean, res, keys)
     _, stats = jft.estimate_evidence_lower_bound(
         likelihood,
@@ -1367,10 +1376,10 @@ def test_elbo_sample_quality_predicts_truncated_cg_bias(maxiter):
         verbose=False,
     )
 
-    res = np.asarray(res)
-    quality = np.mean(np.einsum("ij,jk,ik->i", res, Lam, res)) / n
+    quality = quality_of(res)
     assert_allclose(stats["sample_quality"], quality, rtol=1e-10)
-    assert abs(quality - 1.0) > 0.05  # under-converged CG is visible
+    # Same keys, converged CG: the truncation shows far above the MC noise.
+    assert quality - quality_of(draw(dict(maxiter=200))) > 0.5
     # Quadratic energy at the exact mean: the ELBO is off by N/2 (1 - quality).
     assert_allclose(stats["elbo_mean"] - log_z, 0.5 * n * (1.0 - quality), atol=1e-8)
 
@@ -1642,3 +1651,34 @@ def test_elbo_log_weights_warn_unless_samples_are_exact_pairs(monkeypatch):
     for samples in (geovi_like, no_keys):
         jft.estimate_evidence_lower_bound(likelihood, samples, **kw)
         assert "linear (MGVI) samples" in warnings.pop()
+
+
+def test_elbo_sample_quality_with_point_estimated_residuals():
+    # The sampler stores a frozen leaf's residual as zeros of shape (1,) * ndim.
+    K = jnp.asarray(np.random.default_rng(0).standard_normal((6, 8)) / 3.0)
+    domain = {
+        "x": jax.ShapeDtypeStruct((8,), jnp.float64),
+        "b": jax.ShapeDtypeStruct((2,), jnp.float64),
+    }
+    forward = jft.Model(lambda p: jnp.exp(K @ p["x"] + p["b"][0]), domain=domain)
+    likelihood = jft.Gaussian(jnp.ones(6)).amend(forward)
+    pos = jft.Vector({"x": jnp.zeros(8), "b": jnp.full(2, 0.1)})
+    res = [
+        jft.draw_residual(likelihood, pos, k, point_estimates=("b",))[0]
+        for k in random.split(random.PRNGKey(0), 2)
+    ]
+    assert res[0]["b"].shape == (2, 1)  # (+, -) pair, frozen leaf not expanded
+    stacked = tree_map(lambda *r: jnp.concatenate(r), *res)
+    full = tree_map(
+        lambda r, p: jnp.broadcast_to(r, r.shape[:1] + p.shape), stacked, pos
+    )
+    kw = dict(n_eigenvalues=3, metric_jit=False, output_directory=None, verbose=False)
+
+    _, stats = jft.estimate_evidence_lower_bound(
+        likelihood, jft.Samples(pos=pos, samples=stacked), **kw
+    )
+    _, stats_full = jft.estimate_evidence_lower_bound(
+        likelihood, jft.Samples(pos=pos, samples=full), **kw
+    )
+    assert_allclose(stats["sample_quality"], stats_full["sample_quality"])
+    assert stats["sample_quality"] > 0.0

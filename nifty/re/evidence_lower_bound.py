@@ -692,8 +692,10 @@ def estimate_evidence_lower_bound(
           (0 for the data-space operator), which overestimates the ELBO; only
           `elbo_lw` accounts for them.
         - `elbo_std`: standard deviation of the ELBO samples. This is the
-          spread of the energy under the approximate posterior (about
-          `sqrt(N/2)` for a quadratic energy), not an error of `elbo_mean`.
+          spread of the energy (the likelihood energy if
+          `analytic_prior_term=True`) under the approximate posterior (about
+          `sqrt(N/2)` for a quadratic Hamiltonian), not an error of
+          `elbo_mean`.
         - `mc_se`: Monte Carlo standard error of `elbo_mean`. If the samples
           are antithetic pairs, i.e. `samples.keys` holds one key per pair and
           the members of a pair are adjacent as produced by `optimize_kl`,
@@ -722,8 +724,9 @@ def estimate_evidence_lower_bound(
           Zero unless `use_radau_as_bound=True`.
         - `sample_quality`: mean of `r^T Lambda r / N` over the sample
           residuals `r`, with the metric `Lambda` at `samples.pos` and `N`
-          the number of sampled (not point-estimated) dofs. It is 1 in expectation for exact samples of
-          `N(0, Lambda^{-1})`. For a quadratic energy, `elbo_mean` is off by
+          the number of sampled (not point-estimated) dofs. It is 1 in
+          expectation for exact samples of `N(0, Lambda^{-1})`. For a
+          quadratic energy and `analytic_prior_term=False`, `elbo_mean` is off by
           `N / 2 * (1 - sample_quality)` from the ELBO of exact samples, so
           values far from 1 flag under-converged sampling (e.g. truncated
           CG). The variational gap KL(q||p) is not part of any error above.
@@ -1193,13 +1196,13 @@ def estimate_evidence_lower_bound(
     stats["elbo_std"] = elbo_std
     stats["elbo_se"] = elbo_se
     stats["mc_se"] = mc_se
-    # Point-estimate samplers store frozen residuals as zeros of shape (1,) * ndim.
+    # Point-estimated leaves are stored as zeros of shape (1,) * ndim.
     residuals = (
         _ravel(
             tree_map(
-                lambda p, x: jnp.broadcast_to(x[i], jnp.shape(p)),
-                samples.pos,
+                lambda r, p: jnp.broadcast_to(r[i], jnp.shape(p)),
                 samples._samples,
+                samples.pos,
             )
         )
         for i in range(len(samples))
@@ -1256,7 +1259,7 @@ def estimate_evidence_lower_bound(
             f"\nELBO mean : {elbo_mean:.4e} (lower: {elbo_lw:.4e}, "
             f"upper: {elbo_up:.4e})"
             f"\nELBO se   : {elbo_se:.4e} (Monte Carlo: {mc_se:.4e})"
-            f"\nH spread  : {elbo_std:.4e} (posterior std of the energy)"
+            f"\nE spread  : {elbo_std:.4e} (posterior std of the energy)"
             f"\nSample quality <r^T Lambda r>/N: {stats['sample_quality']:.4f}"
             f"\nControl-variate ELBO: {stats['elbo_cv']:.4e} "
             f"(se {stats['elbo_cv_se']:.4e}), KL gap ~ {stats['kl_gap']:.4e}"
