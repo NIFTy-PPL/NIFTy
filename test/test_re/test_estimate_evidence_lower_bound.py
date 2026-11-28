@@ -1022,7 +1022,8 @@ def test_elbo_mc_se_matches_spread_over_repeated_runs():
     expected = np.sqrt(n / 2 / n_pairs)
     spread = np.std(means, ddof=1)
     assert_allclose(spread, expected, rtol=0.2)
-    assert_allclose(np.mean(mc_ses), expected, rtol=0.1)
+    # rms, as the mean of the std of a few pair means is biased low
+    assert_allclose(np.sqrt(np.mean(np.square(mc_ses))), expected, rtol=0.1)
     # Treating the 2 n_pairs members as independent is too small by sqrt(2).
     assert np.mean(iid_ses) < 0.8 * spread
 
