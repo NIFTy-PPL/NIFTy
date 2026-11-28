@@ -1553,6 +1553,18 @@ def test_elbo_log_weight_stats_against_direct_formulas(antithetic):
     assert_allclose(paired["elbo_cv_se"], np.hypot(se, 0.3))
     is_se = np.std(w, ddof=1) / np.sqrt(8) / w.mean()
     assert_allclose(paired["log_evidence_is_se"], np.hypot(is_se, 0.3))
+    # Gaussian log w with variance 1: SE of Var/2 is sqrt(2 / n) / 2.
+    many = np.random.default_rng(0).standard_normal(20000)
+    stats = _elbo_module()._log_weight_stats(many, antithetic, 0.0)
+    assert_allclose(stats["kl_gap_se"], 0.5 * np.sqrt(2 / many.size), rtol=0.05)
+
+
+def test_elbo_requires_samples():
+    likelihood, _, post_mean, _ = _wiener_filter()
+    with pytest.raises(ValueError, match="needs posterior samples"):
+        jft.estimate_evidence_lower_bound(
+            likelihood, jft.Samples(pos=jnp.asarray(post_mean), samples=None), 1
+        )
 
 
 def test_elbo_log_weights_warn_unless_samples_are_exact_pairs(monkeypatch):

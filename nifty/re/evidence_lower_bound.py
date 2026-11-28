@@ -793,6 +793,8 @@ def estimate_evidence_lower_bound(
         raise TypeError("samples attribute should be of type `Samples`.")
     if not isinstance(likelihood, Likelihood):
         raise TypeError("likelhood is not an instance of `Likelihood`.")
+    if samples._samples is None:
+        raise ValueError("estimate_evidence_lower_bound needs posterior samples.")
 
     trace_log_method = trace_log_method.lower()
     if trace_log_method not in ("eigsh", "slq"):
@@ -1197,13 +1199,14 @@ def estimate_evidence_lower_bound(
     if analytic_prior_term:  # elbo_samples hold the prior term's expectation
         log_w += prior_term - 0.5 * np.array([float(vdot(s, s)) for s in samples])
     exact_pairs = antithetic and all(
-        jnp.allclose(x[::2], -x[1::2]) for x in tree_leaves(samples._samples)
+        jax.jit(lambda x: jnp.allclose(x[::2], -x[1::2]))(x)
+        for x in tree_leaves(samples._samples)
     )
     if not exact_pairs:
         logger.warning(
-            "elbo_cv, kl_gap and log_evidence_is assume linear (MGVI) samples. "
-            "These samples are not exact antithetic pairs (geoVI, or no pair "
-            "keys), so this cannot be checked."
+            "elbo_cv, kl_gap and log_evidence_is are valid only for linear "
+            "(MGVI) samples; these samples are not exact antithetic pairs with "
+            "pair keys (e.g. geoVI samples, or samples without keys)."
         )
     stats.update(_log_weight_stats(log_w, antithetic, 0.5 * slq_remainder_se))
     if verbose:
