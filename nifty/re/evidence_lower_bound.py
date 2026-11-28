@@ -751,7 +751,9 @@ def estimate_evidence_lower_bound(
           samples. The `_se` keys are standard errors over antithetic pairs
           as for `mc_se`; `elbo_cv_se` and `log_evidence_is_se` include the
           SLQ error of the trace-log, and the deterministic trace-log errors
-          in `lower_error` and `upper_error` apply as for `elbo_mean`. The
+          in `lower_error` and `upper_error` apply as for `elbo_mean` (with
+          `analytic_prior_term=True`, `lower_error` also holds the
+          trace-inverse Radau gap, which does not apply to `elbo_cv`). The
           standard errors assume a light-tailed :math:`\\log w`, but
           :math:`\\log w` is often strongly skewed even for near-Gaussian
           posteriors. Then, with 10-20 pairs, `kl_gap_se` and
