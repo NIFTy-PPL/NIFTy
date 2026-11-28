@@ -1016,3 +1016,39 @@ def test_elbo_point_estimates_reject_analytic_prior_term():
             output_directory=None,
             verbose=False,
         )
+
+
+def test_elbo_point_estimates_reject_nonzero_frozen_residuals():
+    likelihood, samples, _, _ = _make_point_estimate_problem(2)
+    residuals = samples._samples
+    residuals = jft.Vector({"a": residuals["a"], "b": residuals["b"] + 1.0})
+    samples = jft.Samples(pos=samples.pos, samples=residuals)
+    with pytest.raises(ValueError, match="nonzero residuals"):
+        jft.estimate_evidence_lower_bound(
+            likelihood,
+            samples,
+            40,
+            compute_all=True,
+            point_estimates=("b",),
+            output_directory=None,
+            verbose=False,
+        )
+
+
+def test_elbo_all_false_point_estimates_allow_analytic_prior_term():
+    likelihood, samples, _, _ = _make_point_estimate_problem(2)
+    kwargs = dict(
+        compute_all=True,
+        analytic_prior_term=True,
+        output_directory=None,
+        verbose=False,
+    )
+    elbo, _ = jft.estimate_evidence_lower_bound(likelihood, samples, 40, **kwargs)
+    elbo_pe, _ = jft.estimate_evidence_lower_bound(
+        likelihood,
+        samples,
+        40,
+        point_estimates=jft.Vector({"a": False, "b": False}),
+        **kwargs,
+    )
+    assert_allclose(elbo_pe, elbo, rtol=1e-12)

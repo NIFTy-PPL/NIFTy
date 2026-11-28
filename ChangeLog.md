@@ -17,6 +17,9 @@ Change categories:
   - Extend `estimate_evidence_lower_bound` with stochastic Lanczos quadrature
     for the trace-log, signal- and data-space evaluation, optional Radau
     diagnostics, and an analytic Gaussian-prior contribution.
+  - Add `point_estimates` to `estimate_evidence_lower_bound`. Samples drawn
+    with point estimates previously got ½ per frozen dof too much entropy, so
+    the estimate exceeded the evidence (#470).
 - Changes
   - Consolidate the public Lanczos and stochastic log-determinant routines with
     the SLQ implementation used by the ELBO estimator so all entry points share

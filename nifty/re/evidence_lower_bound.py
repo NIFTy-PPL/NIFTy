@@ -629,9 +629,10 @@ def estimate_evidence_lower_bound(
         same format as for :func:`draw_linear_residual` and `optimize_kl`
         (a tuple of keys or a boolean tree). Their residuals are zero, so
         only the sampled dofs count towards :math:`N`. The trace-log stays
-        over the full metric; since
-        :math:`\\log\\det\\Lambda = \\log\\det\\Lambda_{aa} +
-        \\log\\det(\\Lambda/\\Lambda_{aa})`, the result is the ELBO over the
+        over the full metric :math:`M` (the inverse of the latent covariance
+        above); since :math:`\\log\\det M = \\log\\det M_{aa} +
+        \\log\\det(M/M_{aa})` for sampled dofs :math:`a`, with the Schur
+        complement :math:`M/M_{aa}`, the result is the ELBO over the
         sampled block plus a Laplace approximation over the point-estimated
         block. It is therefore an approximation of the evidence, not a strict
         lower bound. For nonlinear models the KL-optimal point estimate need
@@ -718,10 +719,6 @@ def estimate_evidence_lower_bound(
                 "trace_log_method='slq'."
             )
 
-    if point_estimates and analytic_prior_term:
-        # The prior term would need the conditional covariance of the sampled block.
-        raise ValueError("analytic_prior_term cannot be combined with point_estimates.")
-
     hamiltonian = StandardHamiltonian(likelihood)
     metric = hamiltonian.metric
     metric_linop, metric_matvec, metric_size = _ravel_metric(
@@ -731,6 +728,15 @@ def estimate_evidence_lower_bound(
     if point_estimates:
         _, _, p_frozen = _parse_point_estimates(point_estimates, samples.pos)
         n_sampled_dofs -= _ravel(p_frozen).size
+        if samples._samples is not None:
+            _, _, r_frozen = _parse_point_estimates(point_estimates, samples._samples)
+            if any(np.any(np.asarray(r) != 0) for r in r_frozen):
+                raise ValueError(
+                    "samples have nonzero residuals in leaves marked as point_estimates."
+                )
+    if n_sampled_dofs < metric_size and analytic_prior_term:
+        # The prior term would need the conditional covariance of the sampled block.
+        raise ValueError("analytic_prior_term cannot be combined with point_estimates.")
     n_data_points = (
         _n_real_dofs(likelihood.lsm_tangents_shape)
         if likelihood.lsm_tangents_shape is not None
