@@ -735,28 +735,32 @@ def estimate_evidence_lower_bound(
           \\Lambda^{-1})`. `elbo_cv` is their mean, a control-variate ELBO:
           it has the expectation of `elbo_mean`, differs from it by
           `N / 2 * (sample_quality - 1)` unless `analytic_prior_term=True`,
-          and the quadratic part of
-          :math:`H` cancels, so its spread is zero for a Wiener filter and
-          small for near-Gaussian posteriors. `kl_gap` is
-          :math:`\\frac12 \\mathrm{Var}(\\log w)`, the second-cumulant
-          estimate of KL(q||p) (exact if :math:`\\log w` is Gaussian).
-          `log_evidence_is` is :math:`\\log \\frac1n \\sum_i w_i`, a lower
-          bound of the evidence in expectation, and `is_ess` the effective
-          sample size :math:`(\\sum w)^2 / \\sum w^2` of the `n` samples.
-          The `_se` keys are standard errors over antithetic pairs as for
-          `mc_se`; `elbo_cv_se` and `log_evidence_is_se` include the SLQ error
-          of the trace-log, and the deterministic trace-log errors in
-          `lower_error` and `upper_error` apply as for `elbo_mean`. The
-          standard errors assume a light-tailed :math:`\\log w`; with a few
-          dozen samples and a heavy lower tail they are too small, most for
-          `kl_gap` and `log_evidence_is`. The keys are valid only for linear (MGVI) samples: for geoVI samples,
-          :math:`\\log q` needs the per-sample :math:`\\log|\\det
-          \\partial g / \\partial \\xi|`, which is not included. A warning is
-          logged unless the samples are exact antithetic pairs with pair
-          keys. With truncated CG the samples do not follow :math:`q`, and
-          `elbo_cv` is then not a strict lower bound. With `point_estimates`
-          the weights cover the sampled block and carry the same Laplace
-          term of the point-estimated block as `elbo_mean`.
+          and the quadratic part of :math:`H` cancels, so its spread is
+          zero for a Wiener filter and small for near-Gaussian posteriors.
+          `kl_gap` is :math:`\\frac12 \\mathrm{Var}(\\log w)`, the
+          second-cumulant estimate of KL(q||p) (exact if :math:`\\log w` is
+          Gaussian). `log_evidence_is` is :math:`\\log \\frac1n \\sum_i w_i`,
+          a lower bound of the evidence in expectation, and `is_ess` the
+          effective sample size :math:`(\\sum w)^2 / \\sum w^2` of the `n`
+          samples. The `_se` keys are standard errors over antithetic pairs
+          as for `mc_se`; `elbo_cv_se` and `log_evidence_is_se` include the
+          SLQ error of the trace-log, and the deterministic trace-log errors
+          in `lower_error` and `upper_error` apply as for `elbo_mean`. The
+          standard errors assume a light-tailed :math:`\\log w`, but
+          :math:`\\log w` is often strongly skewed even for near-Gaussian
+          posteriors. Then, with 10-20 pairs, `kl_gap_se` can be an order of
+          magnitude too small and `kl_gap` usually underestimates the gap,
+          and `elbo_cv_se` and `log_evidence_is_se` are a few times too
+          small; with about 1000 pairs they are still about 1.5 times too
+          small. The keys are valid only for linear (MGVI) samples: for
+          geoVI samples, :math:`\\log q` needs the per-sample
+          :math:`\\log|\\det \\partial g / \\partial \\xi|`, which is not
+          included. A warning is logged unless the samples are exact
+          antithetic pairs with pair keys. With truncated CG the samples do
+          not follow :math:`q`, and `elbo_cv` is then not a strict lower
+          bound. With `point_estimates` the weights cover the sampled block
+          and carry the same Laplace term of the point-estimated block as
+          `elbo_mean`.
         - `trace_inv_exact`, `trace_inv_slq`, `trace_inv_const`, `trace_inv_se`,
           `trace_inv_total`, `prior_mean_sq`, `prior_term`: returned when
           `analytic_prior_term=True`.
