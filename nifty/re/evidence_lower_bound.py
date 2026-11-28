@@ -643,10 +643,13 @@ def estimate_evidence_lower_bound(
           it is the standard error of the pair means; otherwise
           `elbo_std / sqrt(n_samples)`. NaN for a single pair or sample.
         - `elbo_se`: total standard error of `elbo_mean`,
-          `sqrt(mc_se**2 + (trace_log_se / 2 + trace_inv_se / 2)**2)`. The
-          SLQ terms are zero for `trace_log_method="eigsh"`; they share
-          probes and are added linearly. Use it to propagate errors into
-          Bayes factors.
+          `sqrt(mc_se**2 + slq_se**2)`, where `slq_se` (also returned) is the SLQ standard
+          error of the ELBO's trace terms: `trace_log_se / 2`, or with
+          `analytic_prior_term=True` the error of
+          `(trace-log + trace-inverse) / 2` over the shared probes (smaller
+          than the sum of both errors, as the two are anti-correlated). It is
+          zero without an SLQ remainder. Use `elbo_se` to propagate errors
+          into Bayes factors.
         - `elbo_up`: `elbo_mean + elbo_se`.
         - `elbo_lw`: `elbo_mean - elbo_se - lower_error`.
         - `lower_error`: deterministic correction towards lower values. For
@@ -839,6 +842,7 @@ def estimate_evidence_lower_bound(
     exact_log = np.sum(log_eigenvalues)
     slq_remainder = 0.0
     slq_remainder_se = 0.0
+    slq_elbo_se = 0.0
 
     tail_lo = None
     tail_hi = None
@@ -932,7 +936,10 @@ def estimate_evidence_lower_bound(
             extra_fns = None
             if analytic_prior_term:
                 inv_shift = float(use_data_space)
-                extra_fns = {"inv": lambda x: 1.0 / (inv_shift + x) - 1.0}
+                inv_f = lambda x: 1.0 / (inv_shift + x) - 1.0
+                # Both terms enter the ELBO with -1/2 and are anti-correlated
+                # over the shared probes: take the error of their sum per probe.
+                extra_fns = {"inv": inv_f, "elbo": lambda x: log_f(x) + inv_f(x)}
 
             slq_call_kwargs = dict(
                 n=op_size,
@@ -962,6 +969,7 @@ def estimate_evidence_lower_bound(
                 slq_out = _call_slq(slq_key, deflate)
             slq_remainder = float(np.asarray(slq_out["estimate"]))
             slq_remainder_se = float(np.asarray(slq_out["stochastic_se"]))
+            slq_elbo_se = 0.5 * slq_remainder_se
             if analytic_prior_term:
                 centered_inv_remainder = float(
                     np.asarray(slq_out["extra_inv_estimate"])
@@ -970,6 +978,7 @@ def estimate_evidence_lower_bound(
                     n_relevant_dofs - log_eigenvalues.size + centered_inv_remainder
                 )
                 trace_inv_remainder_se = float(np.asarray(slq_out["extra_inv_se"]))
+                slq_elbo_se = 0.5 * float(np.asarray(slq_out["extra_elbo_se"]))
             if use_radau_as_bound:
                 lo = float(np.asarray(slq_out["radau_lo"]))
                 hi = float(np.asarray(slq_out["radau_hi"]))
@@ -1035,9 +1044,8 @@ def estimate_evidence_lower_bound(
     antithetic = samples.keys is not None and 2 * len(samples.keys) == len(samples)
     mc_draws = elbo_samples.reshape(-1, 2).mean(axis=1) if antithetic else elbo_samples
     mc_se = np.std(mc_draws, ddof=1) / np.sqrt(len(mc_draws))
-    # The trace-log and trace-inverse SLQ estimates share probes: add linearly.
-    slq_se = 0.5 * slq_remainder_se + 0.5 * trace_inv_remainder_se
-    elbo_se = np.sqrt(mc_se**2 + slq_se**2)
+    elbo_se = np.sqrt(mc_se**2 + slq_elbo_se**2)
+    stats["slq_se"] = slq_elbo_se
     elbo_up = elbo_mean + elbo_se
     elbo_lw = elbo_mean - elbo_se - stats["lower_error"]
     stats["elbo_lw"], stats["elbo_mean"], stats["elbo_up"] = (

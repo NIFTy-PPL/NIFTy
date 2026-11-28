@@ -163,6 +163,9 @@ def test_estimate_evidence_lower_bound(seed):
     # <r^T Lambda r>, which `sample_quality` measures (N = 2 latent dofs).
     offset = stats["elbo_mean"] - nifty_adjusted_evidence
     assert_allclose(offset, 1.0 - stats["sample_quality"], atol=1e-3)
+    # `optimize_kl` stores antithetic pairs adjacently with one key per pair.
+    pair_means = elbo.reshape(-1, 2).mean(axis=1)
+    assert_allclose(stats["mc_se"], np.std(pair_means, ddof=1) / np.sqrt(n_samples))
 
 
 @pmp("seed", [42, 18])
@@ -1073,28 +1076,38 @@ def test_elbo_sample_quality_predicts_truncated_cg_bias(maxiter):
     assert_allclose(stats["elbo_mean"] - log_z, 0.5 * n * (1.0 - quality), atol=1e-8)
 
 
-def test_elbo_se_includes_slq_errors_and_lower_error_excludes_them():
-    # A dense response gives the Hutchinson probes a nonzero variance.
+@pmp("space", ["signal", "data"])
+def test_elbo_slq_se_matches_spread_over_probe_keys(space):
     rng = np.random.default_rng(0)
-    likelihood, _ = _make_linear_likelihood_and_samples(rng.standard_normal((6, 6)))
-    samples = jft.Samples(pos=jnp.zeros(6), samples=jnp.asarray(rng.random((3, 6))))
-    _, stats = jft.estimate_evidence_lower_bound(
-        likelihood,
-        samples,
-        1,
+    response = rng.standard_normal((10, 10)) / np.sqrt(10)
+    likelihood, _ = _make_linear_likelihood_and_samples(response)
+    samples = jft.Samples(pos=jnp.zeros(10), samples=jnp.asarray(rng.random((3, 10))))
+    kw = dict(
+        n_eigenvalues=0,
         trace_log_method="slq",
-        slq_order=6,
-        slq_num_samples=4,
-        slq_key=1,
+        trace_log_space=space,
+        slq_order=10,
+        slq_num_samples=8,
         analytic_prior_term=True,
         metric_jit=False,
         output_directory=None,
         verbose=False,
     )
 
-    slq_se = 0.5 * stats["trace_log_se"] + 0.5 * stats["trace_inv_se"]
-    assert min(stats["trace_log_se"], stats["trace_inv_se"]) > 0.1 * stats["mc_se"]
-    assert stats["lower_error"] == 0.0
-    assert_allclose(stats["elbo_se"], np.hypot(stats["mc_se"], slq_se))
-    assert_allclose(stats["elbo_lw"], stats["elbo_mean"] - stats["elbo_se"])
-    assert_allclose(stats["elbo_up"], stats["elbo_mean"] + stats["elbo_se"])
+    terms, slq_ses, linear_sums = [], [], []
+    for key in range(40):
+        _, stats = jft.estimate_evidence_lower_bound(
+            likelihood, samples, slq_key=key, **kw
+        )
+        terms.append(0.5 * (stats["trace_log_slq"] + stats["trace_inv_slq"]))
+        slq_ses.append(stats["slq_se"])
+        linear_sums.append(0.5 * (stats["trace_log_se"] + stats["trace_inv_se"]))
+        assert stats["lower_error"] == 0.0  # the SLQ error is in elbo_se only
+        assert_allclose(stats["elbo_se"], np.hypot(stats["mc_se"], stats["slq_se"]))
+        assert_allclose(stats["elbo_lw"], stats["elbo_mean"] - stats["elbo_se"])
+        assert_allclose(stats["elbo_up"], stats["elbo_mean"] + stats["elbo_se"])
+
+    spread = np.std(terms, ddof=1)
+    assert_allclose(np.mean(slq_ses), spread, rtol=0.25)
+    # Trace-log and trace-inverse are anti-correlated over the shared probes.
+    assert np.mean(linear_sums) > 1.5 * spread
