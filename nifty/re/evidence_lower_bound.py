@@ -666,8 +666,10 @@ def estimate_evidence_lower_bound(
           (0 for the data-space operator), which overestimates the ELBO; only
           `elbo_lw` accounts for them.
         - `elbo_std`: standard deviation of the ELBO samples. This is the
-          spread of the energy under the approximate posterior (about
-          `sqrt(N/2)` for a quadratic energy), not an error of `elbo_mean`.
+          spread of the energy (the likelihood energy if
+          `analytic_prior_term=True`) under the approximate posterior (about
+          `sqrt(N/2)` for a quadratic Hamiltonian), not an error of
+          `elbo_mean`.
         - `mc_se`: Monte Carlo standard error of `elbo_mean`. If the samples
           are antithetic pairs, i.e. `samples.keys` holds one key per pair and
           the members of a pair are adjacent as produced by `optimize_kl`,
@@ -1132,8 +1134,16 @@ def estimate_evidence_lower_bound(
     stats["elbo_std"] = elbo_std
     stats["elbo_se"] = elbo_se
     stats["mc_se"] = mc_se
+    # Point-estimated leaves are stored as zeros of shape (1,) * ndim.
     residuals = (
-        _ravel(tree_map(lambda x: x[i], samples._samples)) for i in range(len(samples))
+        _ravel(
+            tree_map(
+                lambda r, p: jnp.broadcast_to(r[i], jnp.shape(p)),
+                samples._samples,
+                samples.pos,
+            )
+        )
+        for i in range(len(samples))
     )
     stats["sample_quality"] = float(
         np.mean([np.vdot(r, metric_matvec(r)) for r in residuals]) / n_sampled_dofs
@@ -1173,7 +1183,7 @@ def estimate_evidence_lower_bound(
             f"\nELBO mean : {elbo_mean:.4e} (lower: {elbo_lw:.4e}, "
             f"upper: {elbo_up:.4e})"
             f"\nELBO se   : {elbo_se:.4e} (Monte Carlo: {mc_se:.4e})"
-            f"\nH spread  : {elbo_std:.4e} (posterior std of the energy)"
+            f"\nE spread  : {elbo_std:.4e} (posterior std of the energy)"
             f"\nSample quality <r^T Lambda r>/N: {stats['sample_quality']:.4f}"
         )
         logger.info(s)
