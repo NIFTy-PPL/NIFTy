@@ -564,6 +564,7 @@ def test_elbo_rejects_nonfinite_lower_radau_result(
             "radau_hi": jnp.asarray(radau_hi),
             "extra_inv_estimate": jnp.asarray(0.0),
             "extra_inv_se": jnp.asarray(0.0),
+            "extra_elbo_se": jnp.asarray(0.0),
             "extra_inv_radau_lo": jnp.asarray(inv_radau_lo),
         }
 
