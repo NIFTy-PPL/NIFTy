@@ -793,7 +793,7 @@ def estimate_evidence_lower_bound(
         raise TypeError("samples attribute should be of type `Samples`.")
     if not isinstance(likelihood, Likelihood):
         raise TypeError("likelhood is not an instance of `Likelihood`.")
-    if samples._samples is None:
+    if len(samples) == 0:
         raise ValueError("estimate_evidence_lower_bound needs posterior samples.")
 
     trace_log_method = trace_log_method.lower()
@@ -1189,8 +1189,16 @@ def estimate_evidence_lower_bound(
     stats["elbo_std"] = elbo_std
     stats["elbo_se"] = elbo_se
     stats["mc_se"] = mc_se
+    # Point-estimate samplers store frozen residuals as zeros of shape (1,) * ndim.
     residuals = (
-        _ravel(tree_map(lambda x: x[i], samples._samples)) for i in range(len(samples))
+        _ravel(
+            tree_map(
+                lambda p, x: jnp.broadcast_to(x[i], jnp.shape(p)),
+                samples.pos,
+                samples._samples,
+            )
+        )
+        for i in range(len(samples))
     )
     quad = np.array([np.vdot(r, metric_matvec(r)) for r in residuals])
     stats["sample_quality"] = float(np.mean(quad) / n_sampled_dofs)

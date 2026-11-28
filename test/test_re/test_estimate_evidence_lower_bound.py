@@ -1465,6 +1465,57 @@ def test_elbo_log_weights_with_point_estimates_are_log_z():
     assert_allclose(stats["kl_gap"], 0.0, atol=1e-8)
 
 
+def test_elbo_log_weights_with_sampler_point_estimate_residuals():
+    likelihood, samples, log_z, _ = _make_point_estimate_problem(2)
+    keys = random.split(random.PRNGKey(1), 2)
+    res = [
+        jft.draw_linear_residual(
+            likelihood,
+            samples.pos,
+            k,
+            point_estimates=("b",),
+            cg_kwargs=dict(maxiter=5),
+        )[0]
+        for k in keys
+    ]
+    res = tree_map(lambda *x: jnp.stack(x), res[0], -res[0], res[1], -res[1])
+    assert res["b"].shape[1:] == (1,)  # frozen leaves are stored collapsed
+    samples = jft.Samples(pos=samples.pos, samples=res, keys=keys)
+    _, stats = jft.estimate_evidence_lower_bound(
+        likelihood,
+        samples,
+        40,
+        point_estimates=("b",),
+        compute_all=True,
+        output_directory=None,
+        verbose=False,
+    )
+    assert_allclose(stats["elbo_cv"], log_z, rtol=0, atol=1e-8)
+
+
+@pmp("analytic_prior_term", [False, True])
+def test_elbo_log_weights_carry_the_slq_trace_log_error(analytic_prior_term):
+    n = 30
+    likelihood, _, post_mean, log_z = _wiener_filter(n=n)
+    res = np.random.default_rng(2).standard_normal((4, n))
+    samples = _antithetic(post_mean, res, random.split(random.PRNGKey(0), 4))
+    _, stats = jft.estimate_evidence_lower_bound(
+        likelihood,
+        samples,
+        5,
+        trace_log_method="slq",
+        slq_num_samples=50,
+        analytic_prior_term=analytic_prior_term,
+        metric_jit=False,
+        output_directory=None,
+        verbose=False,
+    )
+    # log w is constant here, so only the trace-log (not the prior) error enters.
+    assert_allclose(stats["elbo_cv_se"], 0.5 * stats["trace_log_se"])
+    assert stats["elbo_cv_se"] > 0.0
+    assert abs(stats["elbo_cv"] - log_z) < 3 * stats["elbo_cv_se"]
+
+
 def test_elbo_log_weights_match_quadrature_for_a_nonlinear_toy():
     """2-D model with exp forward, 6 data points and sigma = 0.3. The exact
     ELBO of q = N(mean, Lam^-1), its variational gap and the evidence are
