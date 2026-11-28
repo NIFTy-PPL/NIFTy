@@ -1057,8 +1057,16 @@ def estimate_evidence_lower_bound(
     stats["elbo_std"] = elbo_std
     stats["elbo_se"] = elbo_se
     stats["mc_se"] = mc_se
+    # Point-estimated leaves are stored as zeros of shape (1,) * ndim.
     residuals = (
-        _ravel(tree_map(lambda x: x[i], samples._samples)) for i in range(len(samples))
+        _ravel(
+            tree_map(
+                lambda r, p: jnp.broadcast_to(r[i], jnp.shape(p)),
+                samples._samples,
+                samples.pos,
+            )
+        )
+        for i in range(len(samples))
     )
     stats["sample_quality"] = float(
         np.mean([np.vdot(r, metric_matvec(r)) for r in residuals]) / metric_size

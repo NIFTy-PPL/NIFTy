@@ -1120,3 +1120,34 @@ def test_elbo_slq_se_matches_spread_over_probe_keys(space):
     assert_allclose(np.mean(slq_ses), spread, rtol=0.25)
     # Trace-log and trace-inverse are anti-correlated over the shared probes.
     assert np.mean(linear_sums) > 1.5 * spread
+
+
+def test_elbo_sample_quality_with_point_estimated_residuals():
+    # The sampler stores a frozen leaf's residual as zeros of shape (1,) * ndim.
+    K = jnp.asarray(np.random.default_rng(0).standard_normal((6, 8)) / 3.0)
+    domain = {
+        "x": jax.ShapeDtypeStruct((8,), jnp.float64),
+        "b": jax.ShapeDtypeStruct((2,), jnp.float64),
+    }
+    forward = jft.Model(lambda p: jnp.exp(K @ p["x"] + p["b"][0]), domain=domain)
+    likelihood = jft.Gaussian(jnp.ones(6)).amend(forward)
+    pos = jft.Vector({"x": jnp.zeros(8), "b": jnp.full(2, 0.1)})
+    res = [
+        jft.draw_residual(likelihood, pos, k, point_estimates=("b",))[0]
+        for k in random.split(random.PRNGKey(0), 2)
+    ]
+    assert res[0]["b"].shape == (2, 1)  # (+, -) pair, frozen leaf not expanded
+    stacked = tree_map(lambda *r: jnp.concatenate(r), *res)
+    full = tree_map(
+        lambda r, p: jnp.broadcast_to(r, r.shape[:1] + p.shape), stacked, pos
+    )
+    kw = dict(n_eigenvalues=3, metric_jit=False, output_directory=None, verbose=False)
+
+    _, stats = jft.estimate_evidence_lower_bound(
+        likelihood, jft.Samples(pos=pos, samples=stacked), **kw
+    )
+    _, stats_full = jft.estimate_evidence_lower_bound(
+        likelihood, jft.Samples(pos=pos, samples=full), **kw
+    )
+    assert_allclose(stats["sample_quality"], stats_full["sample_quality"])
+    assert stats["sample_quality"] > 0.0
