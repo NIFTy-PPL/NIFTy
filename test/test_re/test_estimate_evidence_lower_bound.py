@@ -1686,3 +1686,150 @@ def test_elbo_sample_quality_with_point_estimated_residuals():
     )
     assert_allclose(stats["sample_quality"], stats_full["sample_quality"])
     assert stats["sample_quality"] > 0.0
+
+
+def _geovi_problem(point_estimates):
+    """geoVI samples of a nonlinear model and the exact entropy correction."""
+    n, m, sig, n_pairs = 30, 24, 0.1, 8
+    rng = np.random.default_rng(1)
+    K = jnp.asarray(rng.standard_normal((m, n)) / np.sqrt(n))
+    domain = {
+        "x": jax.ShapeDtypeStruct((n,), jnp.float64),
+        "b": jax.ShapeDtypeStruct((1,), jnp.float64),
+    }
+    forward = jft.Model(lambda p: jnp.exp(K @ p["x"] + p["b"]), domain=domain)
+    pos = jft.Vector({"x": jnp.asarray(rng.standard_normal(n)), "b": jnp.array([0.2])})
+    d = forward(pos) + sig * rng.standard_normal(m)
+    lh = jft.Gaussian(d, noise_cov_inv=lambda r: r / sig**2).amend(forward)
+    draw = jax.jit(
+        lambda k: jft.draw_residual(
+            lh,
+            pos,
+            k,
+            point_estimates=point_estimates,
+            minimize=jft.optimize._static_newton_cg,
+            minimize_kwargs=dict(xtol=1e-10, maxiter=50),
+            cg_kwargs=dict(absdelta=1e-12, maxiter=500),
+        )[0]
+    )
+    keys = random.split(random.PRNGKey(3), n_pairs)
+    res = tree_map(lambda *a: jnp.concatenate(a), *(draw(k) for k in keys))
+    samples = jft.Samples(pos=pos, samples=res, keys=keys)
+
+    # Dense log det of the geoVI map's Jacobian on the sampled block.
+    ravel = lambda x: jax.flatten_util.ravel_pytree(x)[0]
+    lh_f, p = lh.freeze(point_estimates=point_estimates, primals=pos)
+    p_flat, unravel = jax.flatten_util.ravel_pytree(p)
+    g = lambda x: x + ravel(lh_f.left_sqrt_metric(p, lh_f.transformation(unravel(x))))
+    logdet = lambda x: np.linalg.slogdet(np.asarray(jax.jacfwd(g)(x)))[1]
+    liquid = lambda s: ravel(lh.freeze(point_estimates=point_estimates, primals=s)[1])
+    exact = np.array([logdet(p_flat) - logdet(liquid(s)) for s in samples])
+    return lh, samples, exact
+
+
+@pmp("point_estimates", [(), ("b",)])
+def test_elbo_geovi_entropy_correction_matches_exact(point_estimates):
+    lh, samples, exact = _geovi_problem(point_estimates)
+    _, stats = jft.estimate_evidence_lower_bound(
+        lh,
+        samples,
+        3,
+        trace_log_method="slq",
+        point_estimates=point_estimates,
+        geovi_entropy_probes=16,
+        output_directory=None,
+        verbose=False,
+    )
+    est = stats["geovi_entropy_correction"]
+    se = stats["geovi_entropy_correction_se"]
+    assert abs(np.mean(exact)) > 3 * se  # the correction is resolved
+    assert abs(est - np.mean(exact)) < 2 * se  # 1 SE would hinge on the probe draw
+
+
+def test_elbo_geovi_entropy_correction_vanishes_for_linear_model():
+    likelihood, _, post_mean, _ = _wiener_filter()
+    res = 0.3 * np.random.default_rng(3).standard_normal((3, post_mean.size))
+    samples = _antithetic(post_mean, res, random.split(random.PRNGKey(0), 3))
+    _, stats = jft.estimate_evidence_lower_bound(
+        likelihood,
+        samples,
+        3,
+        trace_log_method="slq",
+        geovi_entropy_probes=4,
+        output_directory=None,
+        verbose=False,
+    )
+    assert stats["geovi_entropy_correction"] == 0.0
+    assert stats["geovi_entropy_correction_se"] == 0.0
+    assert stats["slq_se"] > 0.0
+    assert_allclose(stats["geovi_elbo_se"], stats["elbo_se"], rtol=1e-12)
+    _, default = jft.estimate_evidence_lower_bound(
+        likelihood, samples, 3, trace_log_method="slq", verbose=False
+    )
+    assert "geovi_entropy_correction" not in default  # opt-in
+
+
+@pmp("dtype, probes", [(jnp.float64, -1), (jnp.float32, 1)])
+def test_elbo_geovi_entropy_probes_rejects_invalid_input(dtype, probes):
+    likelihood, samples = _make_simple_likelihood_and_samples()
+    samples = jft.Samples(
+        pos=samples.pos.astype(dtype), samples=samples._samples.astype(dtype)
+    )
+    with pytest.raises(ValueError, match="geovi_entropy_probes"):
+        jft.estimate_evidence_lower_bound(
+            likelihood, samples, 1, geovi_entropy_probes=probes, verbose=False
+        )
+
+
+def test_elbo_geovi_entropy_correction_solves_ill_conditioned_metric():
+    # More dofs than CG's default cap of 200 iterations, and a metric with
+    # condition number ~1e6, against dense solves with the same probes.
+    n, m, sig, n_pairs, n_probes = 300, 250, 0.01, 2, 2
+    rng = np.random.default_rng(1)
+    K = jnp.asarray(rng.standard_normal((m, n)) / np.sqrt(n))
+    domain = jax.ShapeDtypeStruct((n,), jnp.float64)
+    forward = jft.Model(lambda x: jnp.exp(K @ x), domain=domain)
+    pos = jnp.asarray(rng.standard_normal(n))
+    d = forward(pos) + sig * rng.standard_normal(m)
+    lh = jft.Gaussian(d, noise_cov_inv=lambda r: r / sig**2).amend(forward)
+    res = 0.05 * rng.standard_normal((n_pairs, n))
+    samples = _antithetic(pos, res, random.split(random.PRNGKey(0), n_pairs))
+
+    elbo_module = importlib.import_module("nifty.re.evidence_lower_bound")
+    est = elbo_module._geovi_entropy_correction(lh, samples, (), n_probes, True, True)
+
+    jac = jax.jacfwd(lh.transformation)
+    A = np.asarray(jac(pos))
+    Lam = np.eye(n) + A.T @ A
+    keys = random.split(random.fold_in(random.PRNGKey(0), 1), len(samples))
+    dense = []
+    for i, s in enumerate(samples):
+        E = np.linalg.solve(Lam, A.T @ (np.asarray(jac(s)) - A))
+        z = np.asarray(random.rademacher(keys[i // 2], (n_probes, n), jnp.float64))
+        dense.append(
+            np.mean(-np.sum(z * (z @ E.T), 1) + 0.5 * np.sum(z * (z @ (E @ E).T), 1))
+        )
+    assert_allclose(est, dense, rtol=1e-5)
+
+
+def test_elbo_geovi_elbo_se_uses_per_sample_sums(monkeypatch):
+    likelihood, _, post_mean, _ = _wiener_filter()
+    res = 0.3 * np.random.default_rng(3).standard_normal((3, post_mean.size))
+    samples = _antithetic(post_mean, res, random.split(random.PRNGKey(0), 3))
+    delta = np.array([0.5, -0.4, 0.1, 0.3, -0.2, 0.6])
+    elbo_module = importlib.import_module("nifty.re.evidence_lower_bound")
+    monkeypatch.setattr(elbo_module, "_geovi_entropy_correction", lambda *a, **k: delta)
+    elbo, stats = jft.estimate_evidence_lower_bound(
+        likelihood,
+        samples,
+        3,
+        trace_log_method="slq",
+        geovi_entropy_probes=1,
+        output_directory=None,
+        verbose=False,
+    )
+    pair_se = lambda a: np.std(a.reshape(-1, 2).mean(1), ddof=1) / np.sqrt(3)
+    assert_allclose(stats["geovi_entropy_correction"], np.mean(delta))
+    assert_allclose(stats["geovi_entropy_correction_se"], pair_se(delta))
+    expected = np.hypot(pair_se(elbo + delta), stats["slq_se"])
+    assert_allclose(stats["geovi_elbo_se"], expected, rtol=1e-12)
