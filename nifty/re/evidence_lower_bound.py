@@ -209,7 +209,9 @@ def _geovi_entropy_correction(
     Λ̄ = G(ξ̄). With G(ξᵢ) = Λ̄ (1 + Eᵢ), Eᵢ = Λ̄⁻¹ Āᵀ (∂T(ξᵢ) - Ā), the
     difference is -log det(1 + Eᵢ) ≈ -tr Eᵢ + tr Eᵢ² / 2, estimated with
     `n_probes` Rademacher probes, shared by the two members of an antithetic
-    pair so the first-order probe noise cancels in the pair mean.
+    pair so the first-order probe noise cancels in the pair mean. Per probe
+    this costs one CG solve with Λ̄ per sample plus one per pair (per sample
+    without pairs).
 
     The CG solves are not preconditioned with the metric eigenpairs: in split
     form, P Λ̄ P with P = Λ̄^(-1/2) on their span, CG stalls on rounding above
@@ -225,46 +227,55 @@ def _geovi_entropy_correction(
     def rsm(x, v):
         return lh.right_sqrt_metric(x, unravel(v))
 
-    def lsm(t):
-        return _ravel(lh.left_sqrt_metric(pos, t))
+    def lsm(x, t):
+        return _ravel(lh.left_sqrt_metric(x, t))
 
-    def apply_e(x, v):
-        w = lsm(tree_map(jnp.subtract, rsm(x, v), rsm(pos, v)))
-        # Target the residual relative to |v|, not to the possibly much larger
-        # |w|. For ill-conditioned Λ̄, CG usually ends on its rounding stop
-        # above this target, but the leftover residual lies in stiff directions
-        # that Λ̄⁻¹ damps (checked against dense solves in the tests). CG's
-        # fallback maxiter without its cap of 200.
+    def solve(w, z):
+        # Target the residual relative to the probe |z|, not to the possibly
+        # much larger |w|. For ill-conditioned Λ̄, CG usually ends on its
+        # rounding stop above this target, but the leftover residual lies in
+        # stiff directions that Λ̄⁻¹ damps (checked against dense solves in the
+        # tests). CG's fallback maxiter without its cap of 200.
         tol = jnp.finfo(pos_flat.dtype).eps ** 0.5
-        y, info = conjugate_gradient.static_cg(
-            lambda y: y + lsm(rsm(pos, y)),
+        return conjugate_gradient.static_cg(
+            lambda y: y + lsm(pos, rsm(pos, y)),
             w,
-            resnorm=tol * jnp.linalg.norm(v),
+            resnorm=tol * jnp.linalg.norm(z),
             maxiter=20 * pos_flat.size,
         )
-        return y, info
 
-    def estimate(x, probes):
-        def one(z):
-            ez, info1 = apply_e(x, z)
-            eez, info2 = apply_e(x, ez)
-            return -z @ ez + 0.5 * (z @ eez), jnp.maximum(info1, info2)
+    def solve_probes(probes):
+        u, info = jax.vmap(lambda z: solve(z, z))(probes)
+        return u, jnp.max(info)
 
-        est, info = jax.vmap(one)(probes)
+    def estimate(x, probes, us):
+        # With u = Λ̄⁻¹z: zᵀEz = Re<Āu, Dz> and Eᵀz = DᵀĀu need no solve.
+        def one(z, u):
+            dz = tree_map(jnp.subtract, rsm(x, z), rsm(pos, z))
+            ez, info = solve(lsm(pos, dz), z)
+            au = rsm(pos, u)
+            etz = lsm(x, au) - lsm(pos, au)
+            return -jnp.real(vdot(au, dz)) + 0.5 * (etz @ ez), info
+
+        est, info = jax.vmap(one)(probes, us)
         return jnp.mean(est), jnp.max(info)
 
+    solve_probes = _parse_jit(metric_jit)(solve_probes)
     estimate = _parse_jit(metric_jit)(estimate)
     # A stream disjoint from the default SLQ probes, so the two errors are independent.
     keys = jax.random.split(jax.random.fold_in(jax.random.PRNGKey(0), 1), len(samples))
     if antithetic:
         keys = keys[np.arange(len(samples)) // 2]
     out = []
-    for key, s in zip(keys, samples):
-        probes = jax.random.rademacher(
-            key, (n_probes, pos_flat.size), dtype=pos_flat.dtype
-        )
+    for i, (key, s) in enumerate(zip(keys, samples)):
+        if not antithetic or i % 2 == 0:
+            probes = jax.random.rademacher(
+                key, (n_probes, pos_flat.size), dtype=pos_flat.dtype
+            )
+            us, info_u = solve_probes(probes)
         x = likelihood.freeze(point_estimates=point_estimates, primals=s)[1]
-        est, info = estimate(x, probes)
+        est, info = estimate(x, probes, us)
+        info = max(info, info_u)
         if info > 0:  # -1 is CG's rounding stop on an SPD operator
             logger.warning(f"geoVI entropy correction: CG did not converge ({info}).")
         out.append(float(est))
@@ -772,8 +783,9 @@ def estimate_evidence_lower_bound(
         shared within antithetic pairs, neglecting third-order terms. The
         series needs the eigenvalues of :math:`E_i` well inside the unit
         circle; for strongly nonlinear models the truncation error is not
-        part of the SE and can exceed it. Each probe costs two CG solves with
-        :math:`\\bar\\Lambda` per sample. They are unpreconditioned: at high
+        part of the SE and can exceed it. Each probe costs one CG solve with
+        :math:`\\bar\\Lambda` per sample plus one per antithetic pair (per
+        sample without pairs). They are unpreconditioned: at high
         signal-to-noise each can take up to 20 metric applications per sampled
         dof, and a warning is logged when a solve hits that limit.
         The samples must be geoVI samples drawn at `samples.pos` (the
