@@ -1812,6 +1812,36 @@ def test_elbo_geovi_entropy_correction_solves_ill_conditioned_metric():
     assert_allclose(est, dense, rtol=1e-5)
 
 
+def test_elbo_geovi_entropy_correction_unpaired_complex_data():
+    # Without pairs each sample draws its own probes; complex data need the
+    # conjugating inner product in data space.
+    n, m, n_samples, n_probes = 20, 16, 3, 2
+    rng = np.random.default_rng(2)
+    K = jnp.asarray(rng.standard_normal((m, n)) + 1j * rng.standard_normal((m, n)))
+    domain = jax.ShapeDtypeStruct((n,), jnp.float64)
+    forward = jft.Model(lambda x: jnp.exp(K @ x / np.sqrt(2 * n)), domain=domain)
+    pos = jnp.asarray(rng.standard_normal(n))
+    lh = jft.Gaussian(forward(pos), noise_cov_inv=lambda r: r / 0.1**2).amend(forward)
+    res = 0.3 * rng.standard_normal((n_samples, n))
+    samples = jft.Samples(pos=pos, samples=jnp.asarray(res))
+
+    elbo_module = importlib.import_module("nifty.re.evidence_lower_bound")
+    est = elbo_module._geovi_entropy_correction(lh, samples, (), n_probes, False, True)
+
+    jac = jax.jacfwd(lh.transformation)
+    A = np.asarray(jac(pos))
+    Lam = np.eye(n) + (A.conj().T @ A).real
+    keys = random.split(random.fold_in(random.PRNGKey(0), 1), len(samples))
+    dense = []
+    for i, s in enumerate(samples):
+        E = np.linalg.solve(Lam, (A.conj().T @ (np.asarray(jac(s)) - A)).real)
+        z = np.asarray(random.rademacher(keys[i], (n_probes, n), jnp.float64))
+        dense.append(
+            np.mean(-np.sum(z * (z @ E.T), 1) + 0.5 * np.sum(z * (z @ (E @ E).T), 1))
+        )
+    assert_allclose(est, dense, rtol=1e-6)
+
+
 def test_elbo_geovi_elbo_se_uses_per_sample_sums(monkeypatch):
     likelihood, _, post_mean, _ = _wiener_filter()
     res = 0.3 * np.random.default_rng(3).standard_normal((3, post_mean.size))
