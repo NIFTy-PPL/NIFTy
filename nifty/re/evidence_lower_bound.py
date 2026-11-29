@@ -12,7 +12,7 @@ import jax.numpy as jnp
 import numpy as np
 import scipy.linalg as slg
 import scipy.sparse.linalg as ssl
-from jax.tree_util import tree_map
+from jax.tree_util import tree_leaves, tree_map
 
 from .evi import Samples, _parse_jit
 from .likelihood import Likelihood, _parse_point_estimates
@@ -437,6 +437,35 @@ def _eigsh(
     return eigenvalues, eigenvectors
 
 
+_mirrored = jax.jit(lambda x: jnp.allclose(x[::2], -x[1::2]))
+
+
+def _log_weight_stats(log_w, antithetic, slq_se):
+    """Control-variate ELBO, variational gap and importance-sampled evidence
+    from log importance weights, with standard errors over antithetic pairs."""
+    units = log_w.reshape(-1, 2) if antithetic else log_w[:, None]
+    k = units.shape[0]
+
+    def se(x):
+        return np.std(x, ddof=1) / np.sqrt(k)
+
+    means = units.mean(axis=1)
+    # Var(log w) = E[variance within a pair] + Var(pair mean); unbiased also for
+    # correlated pair members.
+    var_terms = units.var(axis=1) + (means - means.mean()) ** 2 * k / (k - 1)
+    w = np.exp(units - log_w.max())
+    w_means = w.mean(axis=1)
+    return {
+        "elbo_cv": float(means.mean()),
+        "elbo_cv_se": float(np.hypot(se(means), slq_se)),
+        "kl_gap": float(0.5 * var_terms.mean()),
+        "kl_gap_se": float(0.5 * se(var_terms)),
+        "log_evidence_is": float(log_w.max() + np.log(w.mean())),
+        "log_evidence_is_se": float(np.hypot(se(w_means) / w.mean(), slq_se)),
+        "is_ess": float(w.sum() ** 2 / np.sum(w**2)),
+    }
+
+
 def estimate_evidence_lower_bound(
     likelihood,
     samples,
@@ -704,6 +733,45 @@ def estimate_evidence_lower_bound(
           `N / 2 * (1 - sample_quality)` from the ELBO of exact samples, so
           values far from 1 flag under-converged sampling (e.g. truncated
           CG). The variational gap KL(q||p) is not part of any error above.
+        - `elbo_cv`, `elbo_cv_se`, `kl_gap`, `kl_gap_se`, `log_evidence_is`,
+          `log_evidence_is_se`, `is_ess`: statistics of the log importance
+          weights :math:`\\log w_i = -H(\\xi_i) + \\frac12 r_i^\\dagger
+          \\Lambda r_i - \\frac12 \\log\\det\\Lambda`, i.e. :math:`\\log p(d,
+          \\xi_i) - \\log q(\\xi_i)` for :math:`q = \\mathcal{N}(\\bar\\xi,
+          \\Lambda^{-1})`. `elbo_cv` is their mean, a control-variate ELBO:
+          it has the expectation of `elbo_mean`, differs from it by
+          `N / 2 * (sample_quality - 1)` unless `analytic_prior_term=True`,
+          and the quadratic part of :math:`H` cancels, so its spread is
+          zero for a Wiener filter and small for near-Gaussian posteriors.
+          `kl_gap` is :math:`\\frac12 \\mathrm{Var}(\\log w)`, the
+          second-cumulant estimate of KL(q||p) (exact if :math:`\\log w` is
+          Gaussian). `log_evidence_is` is :math:`\\log \\frac1n \\sum_i w_i`,
+          a lower bound of the evidence in expectation, and `is_ess` the
+          effective sample size :math:`(\\sum w)^2 / \\sum w^2` of the `n`
+          samples. The `_se` keys are standard errors over antithetic pairs
+          as for `mc_se`; `elbo_cv_se` and `log_evidence_is_se` include the
+          SLQ error of the trace-log, and the deterministic trace-log errors
+          in `lower_error` and `upper_error` apply as for `elbo_mean` (with
+          `analytic_prior_term=True`, `lower_error` also holds the
+          trace-inverse Radau gap, which does not apply to `elbo_cv`). The
+          standard errors assume a light-tailed :math:`\\log w`, but
+          :math:`\\log w` is often strongly skewed even for near-Gaussian
+          posteriors. Then, with 10-20 pairs, `kl_gap_se` and
+          `log_evidence_is_se` can be an order of magnitude too small,
+          `kl_gap` usually underestimates the gap, and `elbo_cv_se` is a few
+          times too small; with about 1000 pairs `elbo_cv_se` is reliable and
+          the other two are still about 1.5-2 times too small. `kl_gap` and
+          the `_se` keys are NaN for a single pair or sample. The keys are
+          valid only for linear (MGVI) samples: for geoVI samples,
+          :math:`\\log q` needs the per-sample :math:`\\log|\\det \\partial g
+          / \\partial \\xi|`, which is not included. A warning is logged
+          unless the samples are exact antithetic pairs with pair keys. With
+          truncated CG, or with residuals drawn at an earlier position (as
+          `optimize_kl` returns them, moved to the position after the last
+          KL step), the samples do not follow :math:`q`, and `elbo_cv` is
+          then not a strict lower bound and `log_evidence_is` is biased. With
+          `point_estimates` the weights cover the sampled block and carry the
+          same Laplace term of the point-estimated block as `elbo_mean`.
         - `trace_inv_exact`, `trace_inv_slq`, `trace_inv_const`, `trace_inv_se`,
           `trace_inv_total`, `prior_mean_sq`, `prior_term`: returned when
           `analytic_prior_term=True`.
@@ -740,6 +808,8 @@ def estimate_evidence_lower_bound(
         raise TypeError("samples attribute should be of type `Samples`.")
     if not isinstance(likelihood, Likelihood):
         raise TypeError("likelhood is not an instance of `Likelihood`.")
+    if len(samples) == 0:
+        raise ValueError("estimate_evidence_lower_bound needs posterior samples.")
 
     trace_log_method = trace_log_method.lower()
     if trace_log_method not in ("eigsh", "slq"):
@@ -1145,9 +1215,22 @@ def estimate_evidence_lower_bound(
         )
         for i in range(len(samples))
     )
-    stats["sample_quality"] = float(
-        np.mean([np.vdot(r, metric_matvec(r)) for r in residuals]) / n_sampled_dofs
+    quad = np.array([np.vdot(r, metric_matvec(r)) for r in residuals])
+    stats["sample_quality"] = float(np.mean(quad) / n_sampled_dofs)
+    # log w = log p(d, ξ) - log q(ξ) = elbo_sample + (rᵀΛr - N) / 2
+    log_w = elbo_samples + 0.5 * (quad - n_sampled_dofs)
+    if analytic_prior_term:  # elbo_samples hold the prior term's expectation
+        log_w += prior_term - 0.5 * np.array([float(vdot(s, s)) for s in samples])
+    exact_pairs = antithetic and all(
+        _mirrored(x) for x in tree_leaves(samples._samples)
     )
+    if not exact_pairs:
+        logger.warning(
+            "elbo_cv, kl_gap and log_evidence_is are valid only for linear "
+            "(MGVI) samples; these samples are not exact antithetic pairs with "
+            "pair keys (e.g. geoVI samples, or samples without keys)."
+        )
+    stats.update(_log_weight_stats(log_w, antithetic, 0.5 * slq_remainder_se))
     if verbose:
         trace_msg = (
             f"\nTrace-log decomposition (in log units)"
@@ -1185,6 +1268,8 @@ def estimate_evidence_lower_bound(
             f"\nELBO se   : {elbo_se:.4e} (Monte Carlo: {mc_se:.4e})"
             f"\nE spread  : {elbo_std:.4e} (posterior std of the energy)"
             f"\nSample quality <r^T Lambda r>/N: {stats['sample_quality']:.4f}"
+            f"\nControl-variate ELBO: {stats['elbo_cv']:.4e} "
+            f"(se {stats['elbo_cv_se']:.4e}), KL gap ~ {stats['kl_gap']:.4e}"
         )
         logger.info(s)
 

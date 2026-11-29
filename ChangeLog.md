@@ -20,7 +20,16 @@ Change categories:
   - Add `point_estimates` to `estimate_evidence_lower_bound`. Samples drawn
     with point estimates previously got ½ per frozen dof too much entropy, so
     the estimate exceeded the evidence (#470).
+  - `estimate_evidence_lower_bound` reports statistics of the log importance
+    weights of linear (MGVI) samples (#474): the control-variate ELBO
+    `elbo_cv`, which is exact with zero spread for a Wiener filter and has a
+    much smaller standard error than `elbo_mean` for near-Gaussian
+    posteriors, the variational-gap estimate `kl_gap` = ½ Var(log w), the
+    importance-sampled evidence `log_evidence_is`, each with a standard error
+    over antithetic pairs, and the effective sample size `is_ess`.
 - Changes
+  - `estimate_evidence_lower_bound` raises a `ValueError` for `Samples`
+    without samples instead of returning a NaN ELBO (#474).
   - Consolidate the public Lanczos and stochastic log-determinant routines with
     the SLQ implementation used by the ELBO estimator so all entry points share
     one recurrence and Gaussian quadrature kernel.
