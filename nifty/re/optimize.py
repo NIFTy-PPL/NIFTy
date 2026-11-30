@@ -131,9 +131,8 @@ def newton_cg(fun=None, x0=None, *args, **kwargs):
     (CG) that stops once its residual drops below ``η·|g|``, where ``|g|`` is
     the norm of the current gradient (1-norm unless ``cg_kwargs`` sets
     ``norm_ord``). The forcing term ``η = min(cg_forcing_max, sqrt(|g| / s))``
-    is SciPy's: loose far from the minimum and tighter as ``|g|`` shrinks. The
-    inner CG may stop earlier on its energy criterion, see
-    ``energy_reduction_factor``. Two keyword arguments set ``η``:
+    is SciPy's: loose far from the minimum and tighter as ``|g|`` shrinks. Two
+    keyword arguments set ``η``:
 
     cg_forcing : {"absolute", "relative"}, default "absolute"
         Scale ``s`` of the forcing term. "absolute" uses ``s = 1``, as SciPy
@@ -148,6 +147,14 @@ def newton_cg(fun=None, x0=None, *args, **kwargs):
         converges.
     cg_forcing_max : float, default 0.5
         Upper bound on ``η``, i.e. the loosest inner solve.
+
+    The inner CG also stops once one of its iterations lowers the energy of the
+    quadratic model by less than ``energy_reduction_factor`` times the energy
+    decrease of the previous Newton step. Close to the minimum, where each
+    Newton step gains far less than the one before, this criterion typically
+    stops the CG before the residual target is reached. For an accurately
+    converged minimum, combine ``cg_forcing="relative"`` with
+    ``energy_reduction_factor=None``.
 
     Both are accepted by :func:`newton_cg`, :func:`static_newton_cg`,
     :func:`trust_ncg` and :func:`minimize` (via ``options``). In
