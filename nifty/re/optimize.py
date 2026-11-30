@@ -918,7 +918,10 @@ def trust_ncg(fun=None, x0=None, *args, **kwargs):
     algorithm.
 
     The Steihaug-CG subproblem stops at the residual target of
-    :func:`newton_cg`, set by ``cg_forcing`` and ``cg_forcing_max``.
+    :func:`newton_cg`, set by ``cg_forcing`` and ``cg_forcing_max``. Here
+    ``|g|`` uses the ``norm_ord`` of ``subproblem_kwargs`` (default 1). The
+    outer stop ``gtol`` is an absolute threshold on that norm, so unlike
+    ``cg_forcing="relative"`` it depends on the energy's scale.
     """
     if x0 is not None:
         assert_arithmetics(x0)

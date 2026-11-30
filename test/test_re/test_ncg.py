@@ -349,8 +349,8 @@ def _scaled_problem(scale):
     return value_and_grad(energy), metric, jnp.zeros(n)
 
 
-# Without the inner CG's energy criterion, so the residual target decides; the
-# trust-region variant does not converge on this problem and runs to `maxiter`
+# Line-search variants: energy criterion off, so the residual target decides.
+# trust_ncg: `gtol` is absolute, so it is disabled and runs to `maxiter` instead.
 _NCG_VARIANTS = {
     "ncg": (jft.optimize._newton_cg, {"energy_reduction_factor": None}),
     "static_ncg": (jft.optimize._static_newton_cg, {"energy_reduction_factor": None}),
@@ -373,7 +373,7 @@ def test_ncg_cg_forcing_scale(variant, forcing):
         assert_array_equal(x1, x2)
         assert (nit1, nhev1) == (nit2, nhev2)
     # η tightens on the unscaled problem but stays at its cap on the scaled one
-    elif variant == "trust_ncg":
+    elif variant == "trust_ncg":  # fixed iteration count, see `_NCG_VARIANTS`
         assert nhev2 < nhev1  # less inner work per step
     else:
         assert nit2 > nit1  # shorter Newton steps, slower convergence
