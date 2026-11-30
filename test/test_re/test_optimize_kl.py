@@ -531,3 +531,37 @@ def test_optimize_kl_save_intermediate_samples(tmp_path, save_intermediate_sampl
     )
     assert (tmp_path / "last.pkl").exists()
     assert not (tmp_path / "intermediate_samples.pkl").exists()
+
+
+@pmp("target", ("kl", "nonlinear", "nonlinear_jit"))
+@pmp("forcing", ("relative", "scaled"))
+def test_optimize_kl_cg_forcing(target, forcing):
+    """`cg_forcing` reaches the Newton-CG of the KL minimizer and the geoVI update."""
+    key = random.PRNGKey(3)
+    lh = jft.Gaussian(random.normal(key, (8,))).amend(
+        jnp.exp, domain=jax.ShapeDtypeStruct((8,), float)
+    )
+    nl = dict(minimize_kwargs=dict(name=None, maxiter=3))
+    kl = dict(minimize_kwargs=dict(name=None, maxiter=3))
+    opt = (kl if target == "kl" else nl)["minimize_kwargs"]
+    opt.update(cg_forcing=forcing, cg_forcing_max=0.3)
+    if target == "nonlinear_jit":
+        nl["minimize"] = jft.optimize._static_newton_cg
+    run = partial(
+        jft.optimize_kl,
+        lh,
+        jnp.zeros(8),
+        key=key,
+        n_total_iterations=1,
+        n_samples=1,
+        nonlinear_minimizer_jit=target == "nonlinear_jit",
+        draw_linear_kwargs=dict(cg_name=None, cg_kwargs=dict(maxiter=10)),
+        nonlinearly_update_kwargs=nl,
+        kl_kwargs=kl,
+    )
+    if forcing == "relative":
+        samples, _ = run()
+        assert jnp.all(jnp.isfinite(samples.samples))
+    else:
+        with pytest.raises(ValueError, match="cg_forcing"):
+            run()

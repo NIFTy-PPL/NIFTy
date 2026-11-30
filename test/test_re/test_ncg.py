@@ -5,10 +5,11 @@ from functools import partial
 
 import jax
 import jax.numpy as jnp
+import numpy as np
 import optax
 import pytest
 from jax import jit, random, value_and_grad
-from numpy.testing import assert_allclose
+from numpy.testing import assert_allclose, assert_array_equal
 
 import nifty.re as jft
 
@@ -324,6 +325,144 @@ def test_minimize_trust_ncg(fun_and_init, maxiter):
     scipy_res = result.x
 
     assert_allclose(jax_res, scipy_res, rtol=2e-6, atol=2e-5)
+
+
+def _scaled_problem(scale):
+    """Nonlinear least-squares energy times `scale`, with its metric.
+
+    At `scale=1`, `|g_0|_1 ~ 0.7`: the order-one gradient SciPy's forcing term assumes.
+    """
+    scale = scale * 2.0**-16
+    n = 32
+    key = random.PRNGKey(7)
+    kern = jnp.exp(-0.5 * (jnp.arange(-4, 5) / 2.0) ** 2)
+    fwd = lambda x: jnp.exp(0.5 * jnp.convolve(x, kern, mode="same"))
+    data = fwd(random.normal(key, (n,))) + 0.05 * random.normal(key + 1, (n,))
+
+    def energy(x):
+        return scale * (0.5 * jnp.sum(((data - fwd(x)) / 0.05) ** 2) + 0.5 * x @ x)
+
+    def metric(x, t):
+        _, jt = jax.jvp(fwd, (x,), (t,))
+        return scale * (jax.vjp(fwd, x)[1](jt / 0.05**2)[0] + t)
+
+    return value_and_grad(energy), metric, jnp.zeros(n)
+
+
+_NCG_VARIANTS = {
+    "ncg": (jft.optimize._newton_cg, {"xtol": 1e-10}),
+    "static_ncg": (jft.optimize._static_newton_cg, {"xtol": 1e-10}),
+    "trust_ncg": (jft.optimize._trust_ncg, {"gtol": 0.0}),
+}
+
+
+# 2**40 ~ 1e12 scales every floating-point operation exactly
+@pmp("variant", tuple(_NCG_VARIANTS))
+@pmp("forcing", ("absolute", "relative"))
+def test_ncg_cg_forcing_scale(variant, forcing):
+    ncg, kw = _NCG_VARIANTS[variant]
+    res = []
+    for scale in (1.0, 2.0**40):
+        vg, metric, x0 = _scaled_problem(scale)
+        r = ncg(
+            None,
+            x0,
+            fun_and_grad=vg,
+            hessp=metric,
+            maxiter=12,
+            cg_forcing=forcing,
+            **kw,
+        )
+        res.append((r.x, int(r.nit), int(r.nhev)))
+    (x1, nit1, nhev1), (x2, nit2, nhev2) = res
+    if forcing == "relative":
+        assert_array_equal(x1, x2)
+        assert (nit1, nhev1) == (nit2, nhev2)
+    else:
+        # η tightens on the unscaled problem but stays at its cap on the scaled one
+        assert not np.array_equal(x1, x2)
+
+
+def _record_resnorm(variant):
+    """Wrap the inner solver of `variant` to record `(|g|_1, resnorm)` per call."""
+    calls = []
+    record = lambda g, rn: calls.append((float(jnp.sum(jnp.abs(g))), float(rn)))
+    if variant == "trust_ncg":
+        sp = jft.conjugate_gradient._cg_steihaug_subproblem
+
+        def spy(f, g, hessp, **kw):
+            jax.debug.callback(record, g, kw["resnorm"])
+            return sp(f, g, hessp, **kw)
+
+        return calls, {"subproblem": spy}
+    cg = (
+        jft.conjugate_gradient._cg
+        if variant == "ncg"
+        else jft.conjugate_gradient._static_cg
+    )
+
+    def spy(mat, j, **kw):
+        jax.debug.callback(record, j, kw["resnorm"])
+        return cg(mat, j, **kw)
+
+    return calls, {"cg": spy}
+
+
+@pmp("variant", tuple(_NCG_VARIANTS))
+@pmp("forcing", (None, "absolute", "relative"))
+@pmp("forcing_max", (None, 0.1))
+def test_ncg_cg_forcing_resnorm(variant, forcing, forcing_max):
+    ncg, kw = _NCG_VARIANTS[variant]
+    vg, metric, x0 = _scaled_problem(2.0**40)
+    calls, spy = _record_resnorm(variant)
+    opt = {"cg_forcing": forcing, "cg_forcing_max": forcing_max}
+    opt = {k: v for k, v in opt.items() if v is not None}
+    ncg(None, x0, fun_and_grad=vg, hessp=metric, maxiter=12, **kw, **spy, **opt)
+
+    mag_g, resnorm = np.array(calls).T
+    eta_max = 0.5 if forcing_max is None else forcing_max
+    s = mag_g[0] if forcing == "relative" else 1.0
+    eta = np.minimum(eta_max, np.sqrt(mag_g / s))
+    assert len(calls) > 2
+    assert_allclose(resnorm, eta * mag_g, rtol=1e-12)
+    if forcing == "relative":
+        assert forcing_max is not None or eta[-1] < eta_max  # tightens as |g| shrinks
+    else:
+        assert_array_equal(eta, eta_max)  # |g| ~ 1e12 pins η at its cap
+
+
+@pmp(
+    "call",
+    (
+        lambda **kw: jft.newton_cg(**kw),
+        lambda **kw: jft.static_newton_cg(**kw),
+        lambda **kw: jft.trust_ncg(**kw),
+        lambda fun_and_grad, x0, **kw: jft.minimize(
+            lambda x: fun_and_grad(x)[0], x0, method="newton-cg", options=kw
+        ),
+        lambda fun_and_grad, x0, **kw: jft.minimize(
+            lambda x: fun_and_grad(x)[0], x0, method="trust-ncg", options=kw
+        ),
+    ),
+)
+def test_ncg_cg_forcing_validation(call):
+    vg, metric, x0 = _scaled_problem(1.0)
+    with pytest.raises(ValueError, match="cg_forcing"):
+        call(fun_and_grad=vg, x0=x0, hessp=metric, maxiter=2, cg_forcing="scaled")
+
+
+def test_ncg_cg_forcing_relative_at_optimum():
+    # g_0 = 0 must not turn the relative forcing term into 0/0
+    vg = lambda x: (0.5 * x @ x, x)
+    with jax.debug_nans(True):
+        r = jft.optimize._newton_cg(
+            None,
+            jnp.zeros(3),
+            fun_and_grad=vg,
+            hessp=lambda x, t: t,
+            cg_forcing="relative",
+        )
+    assert_array_equal(r.x, 0.0)
 
 
 if __name__ == "__main__":

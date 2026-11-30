@@ -111,8 +111,50 @@ def _prepare_fun_vag_hessp(
     return fun, fun_and_grad, hessp
 
 
+def _cg_resnorm(mag_g, mag_g0, cg_forcing, cg_forcing_max):
+    """Inner-CG residual target `η·|g|` with `η = min(cg_forcing_max, √(|g|/s))`."""
+    if cg_forcing == "absolute":
+        ratio = mag_g
+    elif cg_forcing == "relative":
+        ratio = mag_g / jnp.where(mag_g0 > 0, mag_g0, 1.0)  # g_0 = 0: x0 is optimal
+    else:
+        raise ValueError(
+            f"cg_forcing must be 'absolute' or 'relative'; got {cg_forcing!r}"
+        )
+    return jnp.minimum(cg_forcing_max, jnp.sqrt(ratio)) * mag_g
+
+
 def newton_cg(fun=None, x0=None, *args, **kwargs):
-    """Minimize a scalar-valued function using the Newton-CG algorithm."""
+    """Minimize a scalar-valued function using the Newton-CG algorithm.
+
+    Each Newton step solves for its direction with an inner conjugate gradient
+    (CG) that stops once its residual drops below ``η·|g|``, where ``|g|`` is
+    the norm of the current gradient (1-norm unless ``cg_kwargs`` sets
+    ``norm_ord``). The forcing term ``η = min(cg_forcing_max, sqrt(|g| / s))``
+    is SciPy's: loose far from the minimum and tighter as ``|g|`` shrinks. The
+    inner CG may stop earlier on its energy criterion, see
+    ``energy_reduction_factor``. Two keyword arguments set ``η``:
+
+    cg_forcing : {"absolute", "relative"}, default "absolute"
+        Scale ``s`` of the forcing term. "absolute" uses ``s = 1``, as SciPy
+        does, and assumes ``|g|`` is of order one. The 1-norm sums over all
+        parameters and energies such as log-likelihoods are not normalised, so
+        ``|g|`` is often many orders of magnitude larger: ``η`` then stays at
+        ``cg_forcing_max`` for the whole minimization, every inner CG only
+        reduces its residual by that factor, and the outer loop can stop on
+        short Newton steps before reaching the minimum. "relative" uses
+        ``s = |g_0|``, the gradient norm at ``x0``. This makes ``η`` invariant
+        to the scale of the energy and lets it tighten as the minimization
+        converges.
+    cg_forcing_max : float, default 0.5
+        Upper bound on ``η``, i.e. the loosest inner solve.
+
+    Both are accepted by :func:`newton_cg`, :func:`static_newton_cg`,
+    :func:`trust_ncg` and :func:`minimize` (via ``options``). In
+    :func:`optimize_kl`, pass them in the ``minimize_kwargs`` of ``kl_kwargs``
+    (KL minimization) and of ``nonlinearly_update_kwargs`` (geoVI sample
+    updates).
+    """
     if x0 is not None:
         assert_arithmetics(x0)
     return _newton_cg(fun, x0, *args, **kwargs).x
@@ -287,6 +329,8 @@ def _newton_cg(
     cg_kwargs=None,
     time_threshold=None,
     custom_gradnorm=None,
+    cg_forcing="absolute",
+    cg_forcing_max=0.5,
 ):
     norm_ord = 1 if norm_ord is None else norm_ord
     miniter = 0 if miniter is None else miniter
@@ -307,6 +351,7 @@ def _newton_cg(
         partial(jft_norm, ord=norm_ord) if custom_gradnorm is None else custom_gradnorm
     )
     energy, g = fun_and_grad(pos)
+    mag_g0 = jft_norm(g, ord=cg_kwargs.get("norm_ord", 1))
     nfev, njev, nhev = 1, 1, 0
     if jnp.isnan(energy):
         raise ValueError("energy is Nan")
@@ -323,7 +368,7 @@ def _newton_cg(
         else:
             cg_absdelta = None if absdelta is None else absdelta / 100.0
         mag_g = jft_norm(g, ord=cg_kwargs.get("norm_ord", 1))
-        cg_resnorm = jnp.minimum(0.5, jnp.sqrt(mag_g)) * mag_g  # taken from SciPy
+        cg_resnorm = _cg_resnorm(mag_g, mag_g0, cg_forcing, cg_forcing_max)
         default_kwargs = {
             "absdelta": cg_absdelta,
             "resnorm": cg_resnorm,
@@ -429,6 +474,8 @@ def _static_newton_cg(
     name=None,
     cg_kwargs=None,
     custom_gradnorm=None,
+    cg_forcing="absolute",
+    cg_forcing_max=0.5,
 ):
     from jax.debug import callback
 
@@ -456,6 +503,7 @@ def _static_newton_cg(
         partial(jft_norm, ord=norm_ord) if custom_gradnorm is None else custom_gradnorm
     )
     energy, g = fun_and_grad(pos)
+    mag_g0 = jft_norm(g, ord=cg_kwargs.get("norm_ord", 1))
     conditional_raise(jnp.isnan(energy), ValueError("energy is Nan"))
     val = {
         "status": jnp.where(maxiter == 0, 0, -2),
@@ -488,7 +536,7 @@ def _static_newton_cg(
             )
         cg_absdelta = jnp.array(cg_absdelta, dtype=energy.dtype)
         mag_g = jft_norm(g, ord=cg_kwargs.get("norm_ord", 1))
-        cg_resnorm = jnp.minimum(0.5, jnp.sqrt(mag_g)) * mag_g  # taken from SciPy
+        cg_resnorm = _cg_resnorm(mag_g, mag_g0, cg_forcing, cg_forcing_max)
         default_kwargs = {
             "absdelta": cg_absdelta,
             "resnorm": cg_resnorm,
@@ -687,6 +735,8 @@ def _trust_ncg(
     fun_and_grad: Optional[Callable] = None,
     subproblem_kwargs: Optional[Dict[str, Any]] = None,
     name: Optional[str] = None,
+    cg_forcing: str = "absolute",
+    cg_forcing_max: Union[float, jnp.ndarray] = 0.5,
 ) -> OptimizeResults:
     from jax.debug import callback
 
@@ -754,7 +804,7 @@ def _trust_ncg(
             cg_absdelta = energy_reduction_factor * (old_fval - f_k)
         else:
             cg_absdelta = None if absdelta is None else absdelta / 100.0
-        cg_resnorm = jnp.minimum(0.5, jnp.sqrt(g_k_mag)) * g_k_mag
+        cg_resnorm = _cg_resnorm(g_k_mag, g_0_mag, cg_forcing, cg_forcing_max)
         # TODO: add an internal success check for future subproblem approaches
         # that might not be solvable
         default_kwargs = {
@@ -855,6 +905,12 @@ def _trust_ncg(
 
 
 def trust_ncg(fun=None, x0=None, *args, **kwargs):
+    """Minimize a scalar-valued function using the trust-region Newton-CG
+    algorithm.
+
+    The Steihaug-CG subproblem stops at the residual target of
+    :func:`newton_cg`, set by ``cg_forcing`` and ``cg_forcing_max``.
+    """
     if x0 is not None:
         assert_arithmetics(x0)
     return _trust_ncg(fun, x0, *args, **kwargs).x
@@ -869,7 +925,11 @@ def minimize(
     tol: Optional[float] = None,
     options: Optional[Mapping[str, Any]] = None,
 ) -> OptimizeResults:
-    """Minimize fun."""
+    """Minimize fun.
+
+    ``options`` are passed to the solver of ``method``, see :func:`newton_cg`
+    and :func:`trust_ncg`, e.g. ``cg_forcing`` for the inner-CG tolerance.
+    """
     assert_arithmetics(x0)
     if options is None:
         options = {}
