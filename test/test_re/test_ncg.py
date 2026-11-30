@@ -380,7 +380,7 @@ def test_ncg_cg_forcing_scale(variant, forcing):
         assert (nit1, nhev1) == (nit2, nhev2)
     else:
         # η tightens on the unscaled problem but stays at its cap on the scaled one
-        assert not np.array_equal(x1, x2)
+        assert nhev2 < nhev1
 
 
 def _record_resnorm(variant):

@@ -17,6 +17,12 @@ Change categories:
   - Extend `estimate_evidence_lower_bound` with stochastic Lanczos quadrature
     for the trace-log, signal- and data-space evaluation, optional Radau
     diagnostics, and an analytic Gaussian-prior contribution.
+  - Add `cg_forcing` and `cg_forcing_max` to the Newton-CG minimizers
+    (`newton_cg`, `static_newton_cg`, `trust_ncg`, `minimize`, and via
+    `minimize_kwargs` in `optimize_kl`). `cg_forcing="relative"` measures the
+    gradient against its value at the start, so the inner-CG stop no longer
+    depends on the energy's scale and tightens as the minimization converges.
+    The default, "absolute" with `cg_forcing_max=0.5`, keeps today's behaviour.
 - Changes
   - Consolidate the public Lanczos and stochastic log-determinant routines with
     the SLQ implementation used by the ELBO estimator so all entry points share

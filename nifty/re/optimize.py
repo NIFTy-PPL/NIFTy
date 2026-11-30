@@ -119,7 +119,7 @@ def _cg_resnorm(mag_g, mag_g0, cg_forcing, cg_forcing_max):
         ratio = mag_g / jnp.where(mag_g0 > 0, mag_g0, 1.0)  # g_0 = 0: x0 is optimal
     else:
         raise ValueError(
-            f"cg_forcing must be 'absolute' or 'relative'; got {cg_forcing!r}"
+            f"cg_forcing must be 'absolute' or 'relative'; got {str(cg_forcing)!r}"
         )
     return jnp.minimum(cg_forcing_max, jnp.sqrt(ratio)) * mag_g
 
