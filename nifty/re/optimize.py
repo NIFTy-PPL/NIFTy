@@ -150,11 +150,13 @@ def newton_cg(fun=None, x0=None, *args, **kwargs):
 
     The inner CG also stops once one of its iterations lowers the energy of the
     quadratic model by less than ``energy_reduction_factor`` times the energy
-    decrease of the previous Newton step. Close to the minimum, where each
-    Newton step gains far less than the one before, this criterion typically
-    stops the CG before the residual target is reached. For an accurately
-    converged minimum, combine ``cg_forcing="relative"`` with
-    ``energy_reduction_factor=None``.
+    decrease of the previous Newton step, or else, if ``absdelta`` is set, by
+    less than ``absdelta / 100``. Close to the minimum, where each Newton step
+    gains far less than the one before, this criterion typically stops the CG
+    before the residual target is reached. For an accurately converged
+    minimum, combine ``cg_forcing="relative"`` with
+    ``energy_reduction_factor=None`` and, if ``absdelta`` is set,
+    ``cg_kwargs={"absdelta": None}``.
 
     Both are accepted by :func:`newton_cg`, :func:`static_newton_cg`,
     :func:`trust_ncg` and :func:`minimize` (via ``options``). In

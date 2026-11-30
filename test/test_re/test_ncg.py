@@ -349,10 +349,12 @@ def _scaled_problem(scale):
     return value_and_grad(energy), metric, jnp.zeros(n)
 
 
+# Without the inner CG's energy criterion, so the residual target decides; the
+# trust-region variant does not converge on this problem and runs to `maxiter`
 _NCG_VARIANTS = {
-    "ncg": (jft.optimize._newton_cg, {"xtol": 1e-10}),
-    "static_ncg": (jft.optimize._static_newton_cg, {"xtol": 1e-10}),
-    "trust_ncg": (jft.optimize._trust_ncg, {"gtol": 0.0}),
+    "ncg": (jft.optimize._newton_cg, {"energy_reduction_factor": None}),
+    "static_ncg": (jft.optimize._static_newton_cg, {"energy_reduction_factor": None}),
+    "trust_ncg": (jft.optimize._trust_ncg, {"gtol": 0.0, "maxiter": 12}),
 }
 
 
@@ -364,23 +366,17 @@ def test_ncg_cg_forcing_scale(variant, forcing):
     res = []
     for scale in (1.0, 2.0**40):
         vg, metric, x0 = _scaled_problem(scale)
-        r = ncg(
-            None,
-            x0,
-            fun_and_grad=vg,
-            hessp=metric,
-            maxiter=12,
-            cg_forcing=forcing,
-            **kw,
-        )
+        r = ncg(None, x0, fun_and_grad=vg, hessp=metric, cg_forcing=forcing, **kw)
         res.append((r.x, int(r.nit), int(r.nhev)))
     (x1, nit1, nhev1), (x2, nit2, nhev2) = res
     if forcing == "relative":
         assert_array_equal(x1, x2)
         assert (nit1, nhev1) == (nit2, nhev2)
+    # η tightens on the unscaled problem but stays at its cap on the scaled one
+    elif variant == "trust_ncg":
+        assert nhev2 < nhev1  # less inner work per step
     else:
-        # η tightens on the unscaled problem but stays at its cap on the scaled one
-        assert nhev2 < nhev1
+        assert nit2 > nit1  # shorter Newton steps, slower convergence
 
 
 def _record_resnorm(variant):
@@ -417,7 +413,7 @@ def test_ncg_cg_forcing_resnorm(variant, forcing, forcing_max):
     calls, spy = _record_resnorm(variant)
     opt = {"cg_forcing": forcing, "cg_forcing_max": forcing_max}
     opt = {k: v for k, v in opt.items() if v is not None}
-    ncg(None, x0, fun_and_grad=vg, hessp=metric, maxiter=12, **kw, **spy, **opt)
+    ncg(None, x0, fun_and_grad=vg, hessp=metric, **{"maxiter": 12, **kw}, **spy, **opt)
 
     mag_g, resnorm = np.array(calls).T
     eta_max = 0.5 if forcing_max is None else forcing_max
