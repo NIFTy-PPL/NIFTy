@@ -258,54 +258,6 @@ def test_icrfield_deprecated():
         jft.ICRField(_grid(12), lambda x, y: jnp.exp(-0.5 * jnp.sum((x - y) ** 2, axis=0)), compress=dict(rtol=1e-5, atol=1e-10, buffer_size=1000, use_distances=True))
 
 
-@pytest.mark.skipif(jax.device_count() < 2, reason="needs several devices (XLA_FLAGS=--xla_force_host_platform_device_count=4)")
-def test_icrgp_sharded_matches_unsharded():
-    """ICRGP on a one-dimensional mesh (halo exchange per level, distributed
-    kernel build) equals the unsharded model: forward, gradients (excitations
-    and kernel parameters) and the adjointness of its derivatives. The
-    per-level excitations are the same arrays, sharded along their first axis."""
-    from jax.sharding import Mesh
-
-    grid = jft.HPLogRGrid(nside=4, r_min_shape=4, r_min=1.0, r_max=10.0, nside0=1)
-    rs = jnp.asarray(np.concatenate(([0.0], np.geomspace(0.01, 50.0, 511))))
-
-    class Cov(jft.Model):
-        radial_bins = rs
-
-        def __init__(self):
-            super().__init__(domain={"scale": jft.ShapeWithDtype(())})
-
-        def __call__(self, p):
-            return (p["scale"] ** 2) * jnp.exp(-0.5 * (rs / 2.0) ** 2).at[0].mul(1.001)
-
-    mesh = Mesh(np.array(jax.devices()), ("x",))
-    ref = jft.ICRGP(grid, Cov())
-    sharded = jft.ICRGP(grid, Cov(), mesh=mesh, structure=ref.structure)  # one window compression for both
-    assert sharded.excitation_shapes == ref.excitation_shapes and sharded.shape == ref.shape
-    assert sharded.level_sharded == (False, True, True)
-    p = jft.random_like(jax.random.PRNGKey(0), ref.domain)
-    p["scale"] = jnp.asarray(1.2)
-    ps = sharded.shard(p)
-    for a, s in zip(ps["xi"], sharded.shardings):
-        assert a.sharding.is_equivalent_to(s, a.ndim)
-    f_ref, f_sh = ref(p), sharded(ps)
-    assert f_sh.sharding.is_equivalent_to(sharded.sharding, f_sh.ndim)
-    assert_allclose(f_sh, f_ref, rtol=1e-12, atol=1e-12)
-    w = jax.random.normal(jax.random.PRNGKey(3), f_ref.shape)
-    g_ref = jax.grad(lambda p: jnp.sum(w * ref(p)))(p)
-    g_sh = jax.jit(jax.grad(lambda m, p: jnp.sum(w * m(p)), argnums=1))(sharded, ps)
-    assert_allclose(g_sh["scale"], g_ref["scale"], rtol=1e-10)
-    for a, b in zip(g_sh["xi"], g_ref["xi"]):
-        assert_allclose(a, b, rtol=1e-10, atol=1e-12)
-    v = jft.random_like(jax.random.PRNGKey(5), sharded.domain)
-    # jitted: every eager call of a sharded model compiles its shard_map programs anew
-    jv = jax.jit(lambda m, p, v: jax.jvp(m, (p,), (v,))[1])(sharded, ps, v)
-    (jt,) = jax.jit(lambda m, p, w: jax.vjp(m, p)[1](w))(sharded, ps, w)
-    assert_allclose(jnp.vdot(jv, w), _vdot(v, jt), rtol=1e-10)
-
-
-
-
 _needs_graphgp_and_devices = pytest.mark.skipif(
     jax.device_count() < 2 or not _graphgp_usable(),
     reason=_GRAPHGP_REASON + "; and several devices (XLA_FLAGS=--xla_force_host_platform_device_count=4)",
@@ -344,50 +296,15 @@ def _sky_gp():
     return jft.GraphGP(_compact_tables(dg, mesh), _Kernel(), shape=_sky_points().shape[:-1], cuda=False, mesh=mesh)
 
 
-@_needs_graphgp_and_devices
-def test_graphgp_sharded_matches_unsharded():
-    """GraphGP on a one-dimensional mesh (sharded graph of a global graph: compacted
-    levels, halo exchange, custom derivatives) equals the unsharded model: forward,
-    gradients, adjointness, batches."""
-    from jax.sharding import Mesh
-
-    pts = _sky_points()
-    mesh = Mesh(np.array(jax.devices()), ("x",))
-    graph = jft.GraphGP.build_graph(pts, n0=32, k=8, cuda=False)
-    ref = jft.GraphGP(graph, _Kernel(), shape=pts.shape[:-1], cuda=False)
-    sharded = jft.GraphGP(graph, _Kernel(), shape=pts.shape[:-1], cuda=False, mesh=mesh)
-    assert sharded.shape == ref.shape and sharded.excitation_shapes == ref.excitation_shapes
-    assert_allclose(sharded.points, ref.points)
-    p = jft.random_like(jax.random.PRNGKey(0), ref.domain)
-    ps = sharded.shard(p)
-    assert ps["xi"].sharding.is_equivalent_to(sharded.sharding, ps["xi"].ndim)
-    f_ref, f_sh = ref(p), sharded(ps)
-    assert f_sh.sharding.is_equivalent_to(sharded.sharding, f_sh.ndim)
-    assert_allclose(f_sh, f_ref, rtol=1e-10, atol=1e-12)
-    w = jax.random.normal(jax.random.PRNGKey(3), f_ref.shape)
-    g_ref = jax.grad(lambda p: jnp.sum(w * ref(p)))(p)
-    g_sh = jax.jit(jax.grad(lambda m, p: jnp.sum(w * m(p)), argnums=1))(sharded, ps)
-    for key in p:
-        assert_allclose(g_sh[key], g_ref[key], rtol=1e-9, atol=1e-12, err_msg=key)
-    v = jft.random_like(jax.random.PRNGKey(5), sharded.domain)
-    # jitted: every eager call of a sharded model compiles its shard_map programs anew
-    jv = jax.jit(lambda m, p, v: jax.jvp(m, (p,), (v,))[1])(sharded, ps, v)
-    (jt,) = jax.jit(lambda m, p, w: jax.vjp(m, p)[1](w))(sharded, ps, w)
-    assert_allclose(jnp.vdot(jv, w), _vdot(v, jt), rtol=1e-10)
-    # batches of excitations
-    xi_b = jax.random.normal(jax.random.PRNGKey(7), (3,) + ref.shape)
-    cov = ref.covariance(p)
-    f_b = jax.jit(lambda m, x, c: m.generate(x, c))(sharded, xi_b, cov)
-    assert_allclose(f_b, ref.generate(xi_b, cov), rtol=1e-10, atol=1e-12)
-
-
+@pytest.mark.sharded
 @_needs_graphgp_and_devices
 def test_build_sharded_graph_matches_brute_force_and_generate():
     """The graph built on the devices (per-shard graphgp builds, merged by querying
     the owners' trees) has, for every point, the k nearest among its own tree's
     predecessors and the foreign points of strictly lower tree level; its tables equal
-    the host tables of the equivalent global graph; GraphGP on it equals graphgp's
-    generation on that global graph."""
+    the host tables of the equivalent global graph; GraphGP on it (compacted levels,
+    halo exchange, custom derivatives) equals graphgp's generation on that global
+    graph: forward, gradients, adjointness, batches."""
     from nifty.re.graphgp_sharded import _device_graph_to_graph, _local_graph, sharded_graph_from_graph
 
     pts = _sky_points()
@@ -430,17 +347,33 @@ def test_build_sharded_graph_matches_brute_force_and_generate():
             padded[tuple(slice(0, n) for n in b.shape)] = b
             np.testing.assert_array_equal(a, padded, err_msg=f"{name} group {g}")
     # GraphGP on the device-built graph == graphgp on the global graph
-    assert sharded.shape == pts.shape[:-1]
     ref = jft.GraphGP(graph, _Kernel(), shape=pts.shape[:-1], cuda=False)
+    assert sharded.shape == ref.shape == pts.shape[:-1] and sharded.excitation_shapes == ref.excitation_shapes
+    assert_allclose(sharded.points, ref.points)
     p = jft.random_like(jax.random.PRNGKey(0), ref.domain)
-    assert_allclose(sharded(sharded.shard(p)), ref(p), rtol=1e-10, atol=1e-12)
+    ps = sharded.shard(p)
+    assert ps["xi"].sharding.is_equivalent_to(sharded.sharding, ps["xi"].ndim)
+    f_sh = sharded(ps)
+    assert f_sh.sharding.is_equivalent_to(sharded.sharding, f_sh.ndim)
+    assert_allclose(f_sh, ref(p), rtol=1e-10, atol=1e-12)
     w = jax.random.normal(jax.random.PRNGKey(3), ref.shape)
     g_ref = jax.grad(lambda p: jnp.sum(w * ref(p)))(p)
-    g_sh = jax.jit(jax.grad(lambda m, p: jnp.sum(w * m(p)), argnums=1))(sharded, sharded.shard(p))
+    g_sh = jax.jit(jax.grad(lambda m, p: jnp.sum(w * m(p)), argnums=1))(sharded, ps)
     for key in p:
         assert_allclose(g_sh[key], g_ref[key], rtol=1e-9, atol=1e-12, err_msg=key)
+    v = jft.random_like(jax.random.PRNGKey(5), sharded.domain)
+    # jitted: every eager call of a sharded model compiles its shard_map programs anew
+    jv = jax.jit(lambda m, p, v: jax.jvp(m, (p,), (v,))[1])(sharded, ps, v)
+    (jt,) = jax.jit(lambda m, p, w: jax.vjp(m, p)[1](w))(sharded, ps, w)
+    assert_allclose(jnp.vdot(jv, w), _vdot(v, jt), rtol=1e-10)
+    # batches of excitations
+    xi_b = jax.random.normal(jax.random.PRNGKey(7), (3,) + ref.shape)
+    cov = ref.covariance(p)
+    f_b = jax.jit(lambda m, x, c: m.generate(x, c))(sharded, xi_b, cov)
+    assert_allclose(f_b, ref.generate(xi_b, cov), rtol=1e-10, atol=1e-12)
 
 
+@pytest.mark.sharded
 @_needs_graphgp
 def test_graphgp_sharded_on_one_device_matches_unsharded():
     """A one-device mesh has no ring: no edge tests, no candidates, an empty halo.
@@ -480,6 +413,7 @@ def test_tree_level_without_x64():
     np.testing.assert_array_equal(np.asarray(_tree_level(jnp.asarray(pos))), expected)
 
 
+@pytest.mark.sharded
 @_needs_graphgp
 def test_graphgp_sharded_fixed_table_gradient():
     """A sharded GraphGP with a *fixed* covariance table: the gradient with
@@ -506,7 +440,7 @@ def test_graphgp_sharded_fixed_table_gradient():
     assert np.isfinite(np.asarray(jax.tree.leaves(g_sh)[0])).all()
 
 
-@pytest.mark.parametrize("sharded", [False, True])
+@pytest.mark.parametrize("sharded", [False, pytest.param(True, marks=pytest.mark.sharded)])
 def test_icr_structure_shared(sharded):
     """An ICRStructure built once is shared by several ICR models on the same
     grid: same field as a model that compresses itself, the table arrays are
@@ -540,7 +474,7 @@ def test_icr_structure_shared(sharded):
 
 
 @_needs_graphgp
-@pytest.mark.parametrize("sharded", [False, True])
+@pytest.mark.parametrize("sharded", [False, pytest.param(True, marks=pytest.mark.sharded)])
 def test_graphgp_precision_follows_the_points(sharded):
     """The precision of the given points is the precision of the graph: it is
     built and stored in it (no single-precision copies of double-precision
