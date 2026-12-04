@@ -282,23 +282,22 @@ def test_matern_amplitude_on_kernel_space():
 
 
 def _spaces_for_adjoint():
-    out = {
+    """The spaces are built when a case runs, so the graphgp cases need graphgp only then."""
+    return {
         "icr1d": lambda: [jft.ICRSpace(_open_grid_1d(), n_bins=128)],
         "icr-healpix": lambda: [jft.ICRSpace(_hp_grid(), n_bins=256)],
         "regular-x-icr": lambda: [jft.RegularSpace((6,), 0.5), jft.ICRSpace(_open_grid_1d(12), n_bins=128)],
-    }
-    if _graphgp_usable():
-        out["graphgp2d"] = lambda: [
+        "graphgp2d": lambda: [
             jft.GraphGPSpace(np.random.default_rng(0).uniform(0.0, 10.0, (120, 2)), n0=16, k=8, n_bins=128, cuda=False)
-        ]
-        out["graphgp-x-icr"] = lambda: [
+        ],
+        "graphgp-x-icr": lambda: [
             jft.GraphGPSpace(np.random.default_rng(1).uniform(0.0, 5.0, (20, 3)), n0=8, k=6, n_bins=64, cuda=False),
             jft.ICRSpace(_open_grid_1d(12), n_bins=128),
-        ]
-    return out
+        ],
+    }
 
 
-@pmp("name", ["icr1d", "icr-healpix", "regular-x-icr", *(pytest.param(n, marks=_needs_graphgp) for n in ("graphgp2d", "graphgp-x-icr"))])
+@pmp("name", [pytest.param(n, marks=_needs_graphgp) if n.startswith("graphgp") else n for n in _spaces_for_adjoint()])
 def test_jvp_vjp_adjoint(name):
     """<J v, w> == <v, J^T w> for the full model (jvp against vjp) and the
     linear transpose of the excitation map against its vjp."""
@@ -394,6 +393,7 @@ def test_correlated_field_sharded_matches_unsharded(kind):
         kernel_space = jft.ICRSpace(grid, n_bins=256)
         kernel_space_sharded = kernel_space
         explicit = mesh
+        tol, gtol = dict(rtol=1e-12, atol=1e-12), dict(rtol=1e-10, atol=1e-12)  # sharded ICR is exact
     else:
         # one global graph for both (the device build is tested in test_gp_models)
         pts = jft.grid_points(grid)
@@ -402,6 +402,7 @@ def test_correlated_field_sharded_matches_unsharded(kind):
         kernel_space_sharded = jft.GraphGPSpace(jft.grid_points(grid, mesh=mesh), graph=graph, n_bins=256, cuda=False)
         assert kernel_space_sharded.mesh is not None
         explicit = None  # inferred from the sharded points
+        tol, gtol = dict(rtol=1e-9, atol=1e-10), dict(rtol=1e-8, atol=1e-10)
     cf = _maker([kernel_space, reg]).finalize()
     cfs = _maker([kernel_space_sharded, reg]).finalize(mesh=explicit)
     assert cfs.mesh is not None and cfs.domain.keys() == cf.domain.keys()
@@ -416,13 +417,13 @@ def test_correlated_field_sharded_matches_unsharded(kind):
     f, fs = jax.jit(lambda cf, p: cf(p))(cf, p), jax.jit(lambda cf, p: cf(p))(cfs, ps)
     assert fs.shape == f.shape == kernel_space.shape + reg.shape
     assert fs.sharding.is_equivalent_to(cfs.sharding, fs.ndim)
-    assert_allclose(fs, f, rtol=1e-9, atol=1e-10)
+    assert_allclose(fs, f, **tol)
     w = jax.random.normal(jax.random.PRNGKey(3), f.shape)
     g = jax.jit(jax.grad(lambda cf, p: jnp.sum(w * cf(p)), argnums=1))(cf, p)
     gs = jax.jit(jax.grad(lambda cf, p: jnp.sum(w * cf(p)), argnums=1))(cfs, ps)
     for key in g:
         for a, b in zip(jax.tree_util.tree_leaves(gs[key]), jax.tree_util.tree_leaves(g[key])):
-            assert_allclose(a, b, rtol=1e-8, atol=1e-10, err_msg=key)
+            assert_allclose(a, b, err_msg=key, **gtol)
     if kind == "icr":
         assert cfs.gps[0].level_sharded == (False, True, True)
     v = jft.random_like(jax.random.PRNGKey(5), cfs.domain)

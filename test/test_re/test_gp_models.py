@@ -258,10 +258,7 @@ def test_icrfield_deprecated():
         jft.ICRField(_grid(12), lambda x, y: jnp.exp(-0.5 * jnp.sum((x - y) ** 2, axis=0)), compress=dict(rtol=1e-5, atol=1e-10, buffer_size=1000, use_distances=True))
 
 
-_needs_graphgp_and_devices = pytest.mark.skipif(
-    jax.device_count() < 2 or not _graphgp_usable(),
-    reason=_GRAPHGP_REASON + "; and several devices (XLA_FLAGS=--xla_force_host_platform_device_count=4)",
-)
+_needs_devices = pytest.mark.skipif(jax.device_count() < 2, reason="needs several devices (XLA_FLAGS=--xla_force_host_platform_device_count=4)")
 
 
 def _sky_points(n_pix=16, n_bins=40, seed=1):
@@ -297,7 +294,8 @@ def _sky_gp():
 
 
 @pytest.mark.sharded
-@_needs_graphgp_and_devices
+@_needs_graphgp
+@_needs_devices
 def test_build_sharded_graph_matches_brute_force_and_generate():
     """The graph built on the devices (per-shard graphgp builds, merged by querying
     the owners' trees) has, for every point, the k nearest among its own tree's
