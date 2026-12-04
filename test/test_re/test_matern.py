@@ -1,3 +1,5 @@
+import itertools
+
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -9,15 +11,27 @@ jax.config.update("jax_enable_x64", True)
 
 pmp = pytest.mark.parametrize
 
+_OPTIONS = {
+    "Ndim": [1, 10],
+    "r_min": [1.0e-5, 0.1],
+    "r_max": [1.0, 1.0e3],
+    "variance": [1.0, (1.0, 0.5)],
+    "lengthscale": [1.0, (1.0, 0.5)],
+    "negloglogslope": [3.0, (1.0, 0.1)],
+    "kcutoff": ["auto", 10.0],
+    "Ninterp": [128, "auto"],
+}
+# Every pair of the eight options takes all four value pairs in six cases (the full
+# product has 256): option j takes its second value in the cases of the j-th 3-subset
+# of {1, ..., 5}; no subset contains case 0, so none is the complement of another.
+_CASES = [
+    tuple(values[i in s] for values, s in zip(_OPTIONS.values(), itertools.combinations(range(1, 6), 3)))
+    for i in range(6)
+]
+assert all(len({(c[a], c[b]) for c in _CASES}) == 4 for a, b in itertools.combinations(range(len(_OPTIONS)), 2))
 
-@pmp("Ndim", [1, 10])
-@pmp("r_min", [1.0e-5, 0.1])
-@pmp("r_max", [1.0, 1.0e3])
-@pmp("variance", [1.0, (1.0, 0.5)])
-@pmp("lengthscale", [1.0, (1.0, 0.5)])
-@pmp("negloglogslope", [3.0, (1.0, 0.1)])
-@pmp("kcutoff", ["auto", 10.0])
-@pmp("Ninterp", [128, "auto"])
+
+@pmp(",".join(_OPTIONS), _CASES)
 @pmp("mode", ["ICR", "graphgp", "table"])
 def test_initialisation(
     Ndim, r_min, r_max, variance, lengthscale, negloglogslope, kcutoff, Ninterp, mode

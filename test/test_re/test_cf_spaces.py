@@ -310,6 +310,7 @@ def test_jvp_vjp_adjoint(name):
     xi = {k: p[k] for k in names}
     v_xi = {k: v[k] for k in names}
 
+    @jax.jit  # one compilation for the five evaluations below instead of five eager ones
     def lin(x):
         return cf({**p, **x})
 
