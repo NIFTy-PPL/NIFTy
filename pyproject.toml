@@ -11,7 +11,7 @@ dependencies = [
     "numpy >= 1.17.0",
     "scipy >= 1.9.0",
 ]
-license.text = "GPL-3.0-or-later"
+license = "GPL-3.0-or-later"
 classifiers = [
     "Development Status :: 5 - Production/Stable",
     "Intended Audience :: Science/Research",
@@ -81,7 +81,7 @@ all = ["nifty[re,re_extra,cl_native,cl_parallel,cl_util,cl_finufft,test,doc]"]
 
 [build-system]
 requires = [
-    "setuptools >= 65.7.0",
+    "setuptools >= 77",
     "numpy >= 1.23.0",
     "scipy >= 1.9.0",
 ]
