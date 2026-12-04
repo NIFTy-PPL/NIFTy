@@ -374,14 +374,16 @@ def test_grid_points():
     assert_allclose(jft.grid_points(grid, 0), np.moveaxis(np.asarray(grid.at(0).index2coord(np.stack(np.meshgrid(*(np.arange(s) for s in grid.at(0).shape), indexing="ij"), 0).reshape(2, -1))), 0, -1).reshape(tuple(grid.at(0).shape) + (3,)))
 
 
+@pytest.mark.sharded
 @_needs_devices
 @pytest.mark.parametrize("kind", ["icr", pytest.param("graphgp", marks=_needs_graphgp)])
 def test_correlated_field_sharded_matches_unsharded(kind):
     """`finalize(mesh=)`: a correlated field with a kernel factor on the mesh
-    (ICR or graphgp, the latter with its graph built on the devices from sharded
-    points, whose mesh is inferred) times a harmonic factor on the second axis
-    equals the unsharded field, values and gradients; excitations drawn by
-    `init` and placed by `shard` carry the field's shardings."""
+    (ICR or graphgp, the latter on a global graph and with sharded points, whose
+    mesh is inferred) times a harmonic factor on the second axis
+    equals the unsharded field: values, gradients and the adjointness of its
+    derivatives; ICR shards a coarse level too (halo exchange); excitations
+    drawn by `init` and placed by `shard` carry the field's shardings."""
     from jax.sharding import Mesh, NamedSharding
     from jax.sharding import PartitionSpec as P
 
@@ -393,9 +395,11 @@ def test_correlated_field_sharded_matches_unsharded(kind):
         kernel_space_sharded = kernel_space
         explicit = mesh
     else:
+        # one global graph for both (the device build is tested in test_gp_models)
         pts = jft.grid_points(grid)
-        kernel_space = jft.GraphGPSpace(pts, n0=32, k=6, n_bins=256, cuda=False)
-        kernel_space_sharded = jft.GraphGPSpace(jft.grid_points(grid, mesh=mesh), n0=32, k=6, n_bins=256, cuda=False)
+        graph = jft.GraphGP.build_graph(pts, n0=32, k=6, cuda=False)
+        kernel_space = jft.GraphGPSpace(pts, graph=graph, n_bins=256, cuda=False)
+        kernel_space_sharded = jft.GraphGPSpace(jft.grid_points(grid, mesh=mesh), graph=graph, n_bins=256, cuda=False)
         assert kernel_space_sharded.mesh is not None
         explicit = None  # inferred from the sharded points
     cf = _maker([kernel_space, reg]).finalize()
@@ -412,18 +416,19 @@ def test_correlated_field_sharded_matches_unsharded(kind):
     f, fs = jax.jit(lambda cf, p: cf(p))(cf, p), jax.jit(lambda cf, p: cf(p))(cfs, ps)
     assert fs.shape == f.shape == kernel_space.shape + reg.shape
     assert fs.sharding.is_equivalent_to(cfs.sharding, fs.ndim)
-    if kind == "graphgp":  # different graphs (global vs device-built): same statistics, not the same field
-        return_early = True
-    else:
-        return_early = False
-    if not return_early:
-        assert_allclose(fs, f, rtol=1e-9, atol=1e-10)
-        w = jax.random.normal(jax.random.PRNGKey(3), f.shape)
-        g = jax.jit(jax.grad(lambda cf, p: jnp.sum(w * cf(p)), argnums=1))(cf, p)
-        gs = jax.jit(jax.grad(lambda cf, p: jnp.sum(w * cf(p)), argnums=1))(cfs, ps)
-        for key in g:
-            for a, b in zip(jax.tree_util.tree_leaves(gs[key]), jax.tree_util.tree_leaves(g[key])):
-                assert_allclose(a, b, rtol=1e-8, atol=1e-10, err_msg=key)
+    assert_allclose(fs, f, rtol=1e-9, atol=1e-10)
+    w = jax.random.normal(jax.random.PRNGKey(3), f.shape)
+    g = jax.jit(jax.grad(lambda cf, p: jnp.sum(w * cf(p)), argnums=1))(cf, p)
+    gs = jax.jit(jax.grad(lambda cf, p: jnp.sum(w * cf(p)), argnums=1))(cfs, ps)
+    for key in g:
+        for a, b in zip(jax.tree_util.tree_leaves(gs[key]), jax.tree_util.tree_leaves(g[key])):
+            assert_allclose(a, b, rtol=1e-8, atol=1e-10, err_msg=key)
+    if kind == "icr":
+        assert cfs.gps[0].level_sharded == (False, True, True)
+    v = jft.random_like(jax.random.PRNGKey(5), cfs.domain)
+    jv = jax.jit(lambda cf, p, v: jax.jvp(cf, (p,), (v,))[1])(cfs, ps, v)
+    (jt,) = jax.jit(lambda cf, p, w: jax.vjp(cf, p)[1](w))(cfs, ps, w)
+    assert_allclose(jnp.vdot(jv, w), _vdot(v, jt), rtol=1e-10)
     # the amplitude parameters placed on the mesh (replicated), as an optimizer running on the
     # mesh holds them: the same field (the covariance table must not reach the manual region
     # of the generator through a closure)
@@ -448,27 +453,3 @@ def test_correlated_field_sharded_matches_unsharded(kind):
         else:
             assert q[name].sharding.is_equivalent_to(s, q[name].ndim)
     assert np.all(np.isfinite(jax.jit(lambda cf, p: cf(p))(cfs, q)))
-
-
-@_needs_devices
-@_needs_graphgp
-def test_correlated_field_sharded_graphgp_same_graph():
-    """With the same (global) graph the sharded graphgp field equals the unsharded one."""
-    from jax.sharding import Mesh
-
-    mesh = Mesh(np.array(jax.devices()), ("x",))
-    grid = jft.HPLogRGrid(nside=4, r_min_shape=4, r_min=1.0, r_max=10.0, nside0=1)
-    pts = jft.grid_points(grid)
-    graph = jft.GraphGP.build_graph(pts, n0=32, k=6, cuda=False)
-    reg = jft.RegularSpace((6,), 0.5)
-    space = jft.GraphGPSpace(pts, graph=graph, n_bins=256, cuda=False)
-    cf = _maker([space, reg]).finalize()
-    cfs = _maker([space, reg]).finalize(mesh=mesh)
-    p = jft.random_like(jax.random.PRNGKey(0), cf.domain)
-    ps = cfs.shard(p)
-    assert_allclose(jax.jit(lambda cf, p: cf(p))(cfs, ps), jax.jit(lambda cf, p: cf(p))(cf, p), rtol=1e-9, atol=1e-10)
-    w = jax.random.normal(jax.random.PRNGKey(3), cf.target.shape if hasattr(cf.target, "shape") else sum((s.shape for s in (space, reg)), ()))
-    g = jax.jit(jax.grad(lambda cf, p: jnp.sum(w * cf(p)), argnums=1))(cf, p)
-    gs = jax.jit(jax.grad(lambda cf, p: jnp.sum(w * cf(p)), argnums=1))(cfs, ps)
-    for key in g:
-        assert_allclose(gs[key], g[key], rtol=1e-8, atol=1e-10, err_msg=key)
