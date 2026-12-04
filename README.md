@@ -71,6 +71,12 @@ pip install --user 'nifty[re]'
 
 To install NIFTy.re with GPU support please manually install JAX following the instructions in the [JAX installation guid](https://docs.jax.dev/en/latest/installation.html).
 
+The Gaussian processes on arbitrary point sets (`GraphGP`, `GraphGPSpace` and their sharded generation) need the optional package [graphgp](https://github.com/stanford-ism/graphgp), installed via the extra `'nifty[graphgp]'`.
+Until graphgp 0.0.3 is released, install it from the `main` branch first:
+```
+pip install --user 'graphgp @ git+https://github.com/stanford-ism/graphgp.git'
+```
+
 If you might want to adapt the NIFTy source code, we suggest installing NIFTy as editable python package with a command such as:
 
 ```
@@ -88,6 +94,7 @@ pytest -n auto --cov=nifty test
 ```
 
 If you are writing your own tests, it is often sufficient to just install the optional test dependencies `'nifty[test]'`. However, to run the full test suit including tests of optional functionality, it is assumed that all optional dependencies are installed.
+Until graphgp 0.0.3 is released, `'nifty[all]'` does not include graphgp; install it as described in [Installation](#installation) to run the graphgp tests.
 
 ### Contributing
 

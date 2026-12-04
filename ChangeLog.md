@@ -64,9 +64,13 @@ Change categories:
 - Changes
   - Fix `ICRField` for a plain callable covariance (`kernel` was unbound).
   - `GraphGP` batches `graphgp.generate` with `vmap`; this needs graphgp with
-    the fix of its `fast_jit` vjp under `vmap` (graphgp branch
-    `fix-fast-jit-vmap`), earlier versions give wrong gradients for batched
-    fields.
+    the fix of its `fast_jit` vjp under `vmap` (graphgp >= 0.0.3, or
+    stanford-ism/graphgp `main` until it is released), earlier versions give
+    wrong gradients for batched fields.
+  - New optional extra `nifty[graphgp]` for `GraphGP`, `GraphGPSpace` and the
+    sharded graphgp generation. Until graphgp 0.0.3 is on PyPI, install
+    graphgp from stanford-ism/graphgp `main` first
+    (`pip install 'graphgp @ git+https://github.com/stanford-ism/graphgp.git'`).
   - `MaternCovarianceModel` gains `mode="table"` (the covariance values on
     `radial_bins`), usable as the kernel model of `ICRGP` and `GraphGP`.
 - Deprecations

@@ -327,7 +327,8 @@ class GraphGP(KernelGP):
             return ggp.generate(self.graph, (rs, cov_vals), x, cuda=self.cuda)
 
         # NOTE, requires graphgp with the fix of the fast_jit vjp under vmap
-        # (branch fix-fast-jit-vmap, 2026-10-28); earlier versions need lax.map here
+        # (graphgp >= 0.0.3, or stanford-ism/graphgp main since 2026-11-02); earlier
+        # versions need lax.map here
         return jax.vmap(gen)(xi).reshape(batch + self.shape)
 
 

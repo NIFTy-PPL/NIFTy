@@ -41,6 +41,13 @@ re_extra = [
     "blackjax",
     "ipython", # currently missing dependenc of blackjax.
 ]
+# GraphGP, GraphGPSpace and the sharded graphgp path. 0.0.3.dev21 is the version
+# of a git install of stanford-ism/graphgp main at 3a9281d; releases >= 0.0.3 match too.
+# shortcut: not in test/all until graphgp 0.0.3 is on PyPI; then add it there (graphgp needs
+# python_version >= "3.11") and raise the bound to >=0.0.3 (a dev bound also admits graphgp pre-releases).
+graphgp = [
+    "graphgp>=0.0.3.dev21",
+]
 cl_native = [
     "ducc0>=0.27.0",
 ]
