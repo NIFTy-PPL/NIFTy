@@ -88,6 +88,9 @@ _GRAPHGP_REASON = "needs graphgp with `refine_step`: stanford-ism graphgp main o
 _needs_graphgp = pytest.mark.skipif(not _graphgp_usable(), reason=_GRAPHGP_REASON)
 
 
+_MODEL_NAMES = ["icr", pytest.param("graphgp", marks=_needs_graphgp)]
+
+
 def _models():
     out = {"icr": lambda kernel, **kw: jft.ICRGP(_grid(), kernel, **kw)}
     if _graphgp_usable():
@@ -103,7 +106,7 @@ def _coordinates(gp):
     return np.asarray(gp.points).reshape(-1, np.asarray(gp.points).shape[-1])
 
 
-@pmp("name", list(_models()))
+@pmp("name", _MODEL_NAMES)
 def test_fixed_and_model_kernel(name):
     """A fixed table and a kernel model giving the same table generate the same
     field; the domains differ by the kernel parameters only."""
@@ -131,7 +134,7 @@ def test_fixed_and_model_kernel(name):
     assert_allclose(out[1], 2.0 * f_fixed, rtol=1e-12)
 
 
-@pmp("name", list(_models()))
+@pmp("name", _MODEL_NAMES)
 def test_covariance_of_generated_field(name):
     """The covariance of the generated field against the table."""
     gp = _models()[name]((RS, _table()))
@@ -143,7 +146,7 @@ def test_covariance_of_generated_field(name):
     assert np.linalg.norm(C - truth) / np.linalg.norm(truth) < 3e-2
 
 
-@pmp("name", list(_models()))
+@pmp("name", _MODEL_NAMES)
 def test_jvp_vjp_adjoint_and_pytree(name):
     """<Jv, w> == <v, J^T w> for the hierarchical model, and no large constants
     when the model is a jit argument."""
@@ -171,7 +174,7 @@ def test_jvp_vjp_adjoint_and_pytree(name):
     assert len(traces) == 1
 
 
-@pmp("name", list(_models()))
+@pmp("name", _MODEL_NAMES)
 def test_correlated_field_composes_models(name):
     """A correlated field with one kernel-based factor equals the manual
     composition of its spectral kernel, the GP model's generate and the
@@ -321,14 +324,24 @@ def _sky_points(n_pix=16, n_bins=40, seed=1):
 
 
 @functools.cache
-def _sky_gp():
-    """GraphGP whose graph is built on all devices from the sharded `_sky_points()` (the mesh is
-    inferred from them; n0=64, k=6). Built once: every device build compiles its shard_map
-    programs anew (about a minute on CPU), so the sharded tests share this graph."""
-    from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
+def _sky_device_graph():
+    """The device graph of `_sky_points()` on all devices (n0=64, k=6) and its mesh. Built once:
+    every device build compiles its shard_map programs anew (about a minute on CPU)."""
+    from jax.sharding import Mesh
+
+    from nifty.re.graphgp_sharded import _build_device_graph
 
     mesh = Mesh(np.array(jax.devices()), ("x",))
-    return jft.GraphGP(jax.device_put(_sky_points(), NamedSharding(mesh, P("x"))), _Kernel(), n0=64, k=6, cuda=False)
+    return _build_device_graph(_sky_points().reshape(-1, 3), mesh, n0=64, k=6, cuda=False), mesh
+
+
+@functools.cache
+def _sky_gp():
+    """GraphGP on the compacted tables of `_sky_device_graph()`, shared by the sharded tests."""
+    from nifty.re.graphgp_sharded import _compact_tables
+
+    dg, mesh = _sky_device_graph()
+    return jft.GraphGP(_compact_tables(dg, mesh), _Kernel(), shape=_sky_points().shape[:-1], cuda=False, mesh=mesh)
 
 
 @_needs_graphgp_and_devices
@@ -374,18 +387,15 @@ def test_build_sharded_graph_matches_brute_force_and_generate():
     the owners' trees) has, for every point, the k nearest among its own tree's
     predecessors and the foreign points of strictly lower tree level; its tables equal
     the host tables of the equivalent global graph; GraphGP on it equals graphgp's
-    generation on that global graph; a sharded points array implies the mesh."""
-    from jax.sharding import Mesh
-
-    from nifty.re.graphgp_sharded import _build_device_graph, _device_graph_to_graph, _local_graph, sharded_graph_from_graph
+    generation on that global graph."""
+    from nifty.re.graphgp_sharded import _device_graph_to_graph, _local_graph, sharded_graph_from_graph
 
     pts = _sky_points()
     N, k, n0 = int(np.prod(pts.shape[:-1])), 6, 64
-    mesh = Mesh(np.array(jax.devices()), ("x",))
+    dg, mesh = _sky_device_graph()
     S = jax.device_count()
     B = N // S
     flat = pts.reshape(N, 3)
-    dg = _build_device_graph(flat, mesh, n0=n0, k=k, cuda=False)
     assert dg.stats["n0"] == n0 and dg.stats["foreign_neighbours"] > 0
     # brute force of the merge rule on the host
     tpos, lvl = np.zeros(N, int), np.zeros(N, int)
@@ -407,7 +417,7 @@ def test_build_sharded_graph_matches_brute_force_and_generate():
     # equivalent global graph, host tables == device tables
     graph = _device_graph_to_graph(dg)
     host = sharded_graph_from_graph(graph, S)
-    sharded = _sky_gp()  # build_sharded_graph of the same points: _compact_tables of the same device graph
+    sharded = _sky_gp()  # on _compact_tables(dg, mesh)
     dev = sharded.graph
     assert dev.group_sizes == host.group_sizes and dev.halo_size == host.halo_size and dev.n0 == host.n0
     np.testing.assert_array_equal(np.asarray(dev.halo), host.halo)
@@ -419,8 +429,8 @@ def test_build_sharded_graph_matches_brute_force_and_generate():
             padded = np.full(a.shape, fill, dtype=b.dtype)  # the device pads empty tables to width 1
             padded[tuple(slice(0, n) for n in b.shape)] = b
             np.testing.assert_array_equal(a, padded, err_msg=f"{name} group {g}")
-    # GraphGP on the device-built graph (sharded points imply the mesh) == graphgp on the global graph
-    assert sharded.mesh is not None and sharded.shape == pts.shape[:-1]
+    # GraphGP on the device-built graph == graphgp on the global graph
+    assert sharded.shape == pts.shape[:-1]
     ref = jft.GraphGP(graph, _Kernel(), shape=pts.shape[:-1], cuda=False)
     p = jft.random_like(jax.random.PRNGKey(0), ref.domain)
     assert_allclose(sharded(sharded.shard(p)), ref(p), rtol=1e-10, atol=1e-12)
@@ -447,7 +457,7 @@ def test_graphgp_sharded_on_one_device_matches_unsharded():
     assert dg.stats["foreign_neighbours"] == 0 and dg.stats["candidates"] == []
     sharded = jft.GraphGP(_compact_tables(dg, mesh), _Kernel(), shape=pts.shape[:-1], cuda=False, mesh=mesh)
     ref = jft.GraphGP(pts, _Kernel(), n0=n0, k=k, cuda=False)
-    assert sharded.mesh is not None and sharded.shape == ref.shape
+    assert sharded.shape == ref.shape
     p = jft.random_like(jax.random.PRNGKey(0), ref.domain)
     assert_allclose(sharded(sharded.shard(p)), ref(p), rtol=1e-10, atol=1e-12)
     w = jax.random.normal(jax.random.PRNGKey(3), ref.shape)
@@ -480,18 +490,16 @@ def test_graphgp_sharded_fixed_table_gradient():
     pts = _sky_points()
     rs = jnp.concatenate([jnp.zeros(1), jnp.geomspace(0.05, 40.0, 255)])
     table = (rs, (1.0 + rs / 3.0) * jnp.exp(-rs / 3.0))
-    n0, k = 64, 6
     sky = _sky_gp()  # its device-built graph (n0=64, k=6) with the fixed table
     sharded = jft.GraphGP(sky.graph, table, shape=pts.shape[:-1], cuda=False, mesh=sky.mesh)
-    ref = jft.GraphGP(sharded.graph if False else pts, table, n0=n0, k=k, cuda=False)
-    p = jft.random_like(jax.random.PRNGKey(0), ref.domain)
-    w = jax.random.normal(jax.random.PRNGKey(3), ref.shape)
+    p = jft.random_like(jax.random.PRNGKey(0), sharded.domain)
+    w = jax.random.normal(jax.random.PRNGKey(3), sharded.shape)
     f_sh = jax.jit(sharded)(sharded.shard(p))
     g_sh = jax.jit(jax.grad(lambda m, p: jnp.sum(w * m(p)), argnums=1))(sharded, sharded.shard(p))
     # the device-built and the host-built graphs differ, so compare against the sharded model's
     # own graph on one device: finite differences of the jitted forward
     eps = 1e-6
-    d = jft.random_like(jax.random.PRNGKey(5), ref.domain)
+    d = jft.random_like(jax.random.PRNGKey(5), sharded.domain)
     fd = (jnp.sum(w * jax.jit(sharded)(sharded.shard({k_: p[k_] + eps * d[k_] for k_ in p}))) - jnp.sum(w * f_sh)) / eps
     lin = sum(jnp.vdot(g_sh[k_], d[k_]) for k_ in p)
     assert_allclose(lin, fd, rtol=1e-4, atol=1e-6)
@@ -536,7 +544,8 @@ def test_icr_structure_shared(sharded):
 def test_graphgp_precision_follows_the_points(sharded):
     """The precision of the given points is the precision of the graph: it is
     built and stored in it (no single-precision copies of double-precision
-    points, no rounding), and a graph that is passed in is used as it is."""
+    points, no rounding), and a graph that is passed in is used as it is.
+    Sharded points imply the mesh."""
     from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
 
     def point_dtypes(gp):
@@ -548,11 +557,11 @@ def test_graphgp_precision_follows_the_points(sharded):
     pts = _sky_points()
     mesh = Mesh(np.array(jax.devices()), ("x",)) if sharded else None
     put = (lambda a: jax.device_put(a, NamedSharding(mesh, P("x")))) if sharded else (lambda a: a)
-    double = _sky_gp() if sharded else jft.GraphGP(pts, _Kernel(), n0=64, k=6, cuda=False)  # the same build
+    double = _sky_gp() if sharded else jft.GraphGP(pts, _Kernel(), n0=64, k=6, cuda=False)  # sharded: the shared device build
     assert point_dtypes(double) == {np.dtype(np.float64)}
     np.testing.assert_array_equal(double.points, pts)  # the given points, not rounded copies
-    single = jft.GraphGP(put(pts.astype(np.float32)), _Kernel(), n0=64, k=6, cuda=False, mesh=mesh)
-    assert point_dtypes(single) == {np.dtype(np.float32)}
+    single = jft.GraphGP(put(pts.astype(np.float32)), _Kernel(), n0=64, k=6, cuda=False)  # sharded points imply the mesh
+    assert (single.mesh is not None) == sharded and point_dtypes(single) == {np.dtype(np.float32)}
     again = jft.GraphGP(single.graph, _Kernel(), shape=pts.shape[:-1], cuda=False, mesh=mesh)
     assert point_dtypes(again) == {np.dtype(np.float32)}
     p = jft.random_like(jax.random.PRNGKey(0), double.domain)
