@@ -37,7 +37,9 @@ test_cl_nix:
 test_re:
   stage: test
   script:
-    - pytest -n auto -q --cov=nifty.re test/test_re
+    # graphgp main has refine_step and the fast_jit vmap fix; drop the git URL once graphgp 0.0.3 is released
+    - pip install '.[graphgp]' 'graphgp @ git+https://github.com/stanford-ism/graphgp.git@3a9281d263f24f1ce939d4bbfd40e065a357cbdb'
+    - pytest -n auto -q -rs --cov=nifty.re test/test_re
     - export XLA_FLAGS="--xla_force_host_platform_device_count=4"
     - pytest -n auto --cov=nifty.re --cov-append test/test_re/test_optimize_kl.py
     - mv .coverage .coverage.re

@@ -800,7 +800,7 @@ class _ShardedGenerate:
         if not hasattr(ggp, "refine_step"):
             raise ImportError(
                 "the sharded graphgp generation needs `graphgp.refine_step` "
-                "(graphgp branch `refine-level` until it is released)"
+                "(graphgp >= 0.0.3, or stanford-ism/graphgp main until it is released)"
             )
         self.g, self.mesh, self.cuda = graph, mesh, bool(cuda)
         if self.cuda:
