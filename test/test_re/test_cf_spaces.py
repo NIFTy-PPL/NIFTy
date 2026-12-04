@@ -16,6 +16,21 @@ pmp = pytest.mark.parametrize
 jax.config.update("jax_enable_x64", True)
 
 
+def _graphgp_usable():
+    """graphgp imports and has `refine_step` (the PyPI release 0.0.2 lacks it and the
+    `fast_jit` vmap fix that GraphGP needs)."""
+    try:
+        import graphgp
+    except ImportError:
+        return False
+    return hasattr(graphgp, "refine_step")
+
+
+_needs_graphgp = pytest.mark.skipif(
+    not _graphgp_usable(), reason="needs graphgp with `refine_step`: stanford-ism graphgp main or a release >= 0.0.3"
+)
+
+
 def _maker(spaces, *, fluctuations=(2.0, 1e-6), slope=(-3.0, 1e-6), offset_std=(1.0, 1e-6)):
     m = jft.CorrelatedFieldMaker("cf")
     m.set_amplitude_total_offset(offset_mean=0.0, offset_std=offset_std)
@@ -142,15 +157,14 @@ def test_hankel_weights_gaussian(dim):
         lambda: jft.ICRSpace(_open_grid_1d(), n_bins=128, chunk_size=7),
         lambda: jft.ICRSpace(_open_grid_2d(), n_bins=256, chunk_size=5),  # 128 bins sit at the positive-definiteness limit here
         lambda: jft.ICRSpace(_open_grid_1d(), n_bins=128, compress=None),
-        lambda: jft.GraphGPSpace(
-            np.random.default_rng(0).uniform(0.0, 10.0, (200, 2)), n0=32, k=12, n_bins=128, cuda=False
+        pytest.param(
+            lambda: jft.GraphGPSpace(np.random.default_rng(0).uniform(0.0, 10.0, (200, 2)), n0=32, k=12, n_bins=128, cuda=False),
+            marks=_needs_graphgp,
         ),
     ],
     ids=["icr1d", "icr2d", "icr1d-uncompressed", "graphgp2d"],
 )
 def test_kernel_space_covariance(make_space):
-    if "GraphGP" in make_space.__code__.co_names:
-        pytest.importorskip("graphgp")
     space = make_space()
     m = _maker([space])
     cf = m.finalize()
@@ -240,8 +254,8 @@ def test_product_regular_icr():
     jax.jit(jax.grad(lambda p: (cf(p) ** 2).sum()))(p)
 
 
+@_needs_graphgp
 def test_product_icr_graphgp_spherical():
-    pytest.importorskip("graphgp")
     pytest.importorskip("jaxbind")
     pts = np.random.default_rng(1).uniform(0.0, 5.0, (50, 3))
     spaces = [jft.SphericalSpace(1), jft.GraphGPSpace(pts, n0=16, k=8, n_bins=256, cuda=False), jft.ICRSpace(_open_grid_1d(12), n_bins=256)]
@@ -273,9 +287,7 @@ def _spaces_for_adjoint():
         "icr-healpix": lambda: [jft.ICRSpace(_hp_grid(), n_bins=256)],
         "regular-x-icr": lambda: [jft.RegularSpace((6,), 0.5), jft.ICRSpace(_open_grid_1d(12), n_bins=128)],
     }
-    try:
-        import graphgp  # noqa: F401
-
+    if _graphgp_usable():
         out["graphgp2d"] = lambda: [
             jft.GraphGPSpace(np.random.default_rng(0).uniform(0.0, 10.0, (120, 2)), n0=16, k=8, n_bins=128, cuda=False)
         ]
@@ -283,8 +295,6 @@ def _spaces_for_adjoint():
             jft.GraphGPSpace(np.random.default_rng(1).uniform(0.0, 5.0, (20, 3)), n0=8, k=6, n_bins=64, cuda=False),
             jft.ICRSpace(_open_grid_1d(12), n_bins=128),
         ]
-    except ImportError:
-        pass
     return out
 
 
@@ -323,15 +333,12 @@ def test_jvp_vjp_adjoint(name):
             assert_allclose(a, b, rtol=1e-10, atol=1e-10)
 
 
-@pmp("name", ["icr-healpix", "graphgp2d", "regular-x-icr"])
+@pmp("name", ["icr-healpix", pytest.param("graphgp2d", marks=_needs_graphgp), "regular-x-icr"])
 def test_models_are_pytrees_without_inlined_constants(name):
     """The arrays of the spaces are dynamic leaves of the model, so passing
     the model into a jitted function inlines no large constants and retraces
     only once."""
-    spaces = _spaces_for_adjoint()
-    if name not in spaces:
-        pytest.importorskip("graphgp")
-    cf = _maker(spaces[name]()).finalize()
+    cf = _maker(_spaces_for_adjoint()[name]()).finalize()
     p = jft.random_like(jax.random.PRNGKey(0), cf.domain)
     leaves = jax.tree_util.tree_leaves(cf)
     n_dynamic = sum(int(np.asarray(l).nbytes) for l in leaves)
@@ -368,7 +375,7 @@ def test_grid_points():
 
 
 @_needs_devices
-@pytest.mark.parametrize("kind", ["icr", "graphgp"])
+@pytest.mark.parametrize("kind", ["icr", pytest.param("graphgp", marks=_needs_graphgp)])
 def test_correlated_field_sharded_matches_unsharded(kind):
     """`finalize(mesh=)`: a correlated field with a kernel factor on the mesh
     (ICR or graphgp, the latter with its graph built on the devices from sharded
@@ -386,7 +393,6 @@ def test_correlated_field_sharded_matches_unsharded(kind):
         kernel_space_sharded = kernel_space
         explicit = mesh
     else:
-        pytest.importorskip("graphgp")
         pts = jft.grid_points(grid)
         kernel_space = jft.GraphGPSpace(pts, n0=32, k=6, n_bins=256, cuda=False)
         kernel_space_sharded = jft.GraphGPSpace(jft.grid_points(grid, mesh=mesh), n0=32, k=6, n_bins=256, cuda=False)
@@ -445,9 +451,9 @@ def test_correlated_field_sharded_matches_unsharded(kind):
 
 
 @_needs_devices
+@_needs_graphgp
 def test_correlated_field_sharded_graphgp_same_graph():
     """With the same (global) graph the sharded graphgp field equals the unsharded one."""
-    pytest.importorskip("graphgp")
     from jax.sharding import Mesh
 
     mesh = Mesh(np.array(jax.devices()), ("x",))

@@ -74,14 +74,24 @@ def _points():
     return np.random.default_rng(0).uniform(0.0, 10.0, (200, 2))
 
 
+def _graphgp_usable():
+    """graphgp imports and has `refine_step` (the PyPI release 0.0.2 lacks it and the
+    `fast_jit` vmap fix that GraphGP needs)."""
+    try:
+        import graphgp
+    except ImportError:
+        return False
+    return hasattr(graphgp, "refine_step")
+
+
+_GRAPHGP_REASON = "needs graphgp with `refine_step`: stanford-ism graphgp main or a release >= 0.0.3"
+_needs_graphgp = pytest.mark.skipif(not _graphgp_usable(), reason=_GRAPHGP_REASON)
+
+
 def _models():
     out = {"icr": lambda kernel, **kw: jft.ICRGP(_grid(), kernel, **kw)}
-    try:
-        import graphgp  # noqa: F401
-
+    if _graphgp_usable():
         out["graphgp"] = lambda kernel, **kw: jft.GraphGP(_points(), kernel, n0=32, k=12, cuda=False, **kw)
-    except ImportError:
-        pass
     return out
 
 
@@ -294,8 +304,8 @@ def test_icrgp_sharded_matches_unsharded():
 
 
 _needs_graphgp_and_devices = pytest.mark.skipif(
-    jax.device_count() < 2 or "graphgp" not in _models(),
-    reason="needs graphgp and several devices (XLA_FLAGS=--xla_force_host_platform_device_count=4)",
+    jax.device_count() < 2 or not _graphgp_usable(),
+    reason=_GRAPHGP_REASON + "; and several devices (XLA_FLAGS=--xla_force_host_platform_device_count=4)",
 )
 
 
@@ -421,7 +431,7 @@ def test_build_sharded_graph_matches_brute_force_and_generate():
         assert_allclose(g_sh[key], g_ref[key], rtol=1e-9, atol=1e-12, err_msg=key)
 
 
-@pytest.mark.skipif("graphgp" not in _models(), reason="needs graphgp")
+@_needs_graphgp
 def test_graphgp_sharded_on_one_device_matches_unsharded():
     """A one-device mesh has no ring: no edge tests, no candidates, an empty halo.
     The device build must not choke on the empty candidate table (it did: a maximum
@@ -460,7 +470,7 @@ def test_tree_level_without_x64():
     np.testing.assert_array_equal(np.asarray(_tree_level(jnp.asarray(pos))), expected)
 
 
-@pytest.mark.skipif("graphgp" not in _models(), reason="needs graphgp")
+@_needs_graphgp
 def test_graphgp_sharded_fixed_table_gradient():
     """A sharded GraphGP with a *fixed* covariance table: the gradient with
     respect to the excitations only (the table's tangent is a symbolic zero)
@@ -521,7 +531,7 @@ def test_icr_structure_shared(sharded):
     assert cf.gps[0]._levels[0].invids is structure.levels[0].invids
 
 
-@pytest.mark.skipif("graphgp" not in _models(), reason="needs graphgp")
+@_needs_graphgp
 @pytest.mark.parametrize("sharded", [False, True])
 def test_graphgp_precision_follows_the_points(sharded):
     """The precision of the given points is the precision of the graph: it is
