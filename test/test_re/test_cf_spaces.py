@@ -298,7 +298,7 @@ def _spaces_for_adjoint():
     return out
 
 
-@pmp("name", list(_spaces_for_adjoint()))
+@pmp("name", ["icr1d", "icr-healpix", "regular-x-icr", *(pytest.param(n, marks=_needs_graphgp) for n in ("graphgp2d", "graphgp-x-icr"))])
 def test_jvp_vjp_adjoint(name):
     """<J v, w> == <v, J^T w> for the full model (jvp against vjp) and the
     linear transpose of the excitation map against its vjp."""
