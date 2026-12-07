@@ -53,7 +53,7 @@
               dependencies = deps.main;
               doCheck = args.doCheck or true;
               checkInputs = if doCheck then deps.test else [ ];
-              pytestFlagsArray = [ "--ignore=test/test_re" ];
+              disabledTestPaths = [ "test/test_re" ];
               postCheck = pkgs.lib.optionalString doCheck ''
                 ${
                   pkgs.lib.getExe' pkgs.mpi "mpirun"
