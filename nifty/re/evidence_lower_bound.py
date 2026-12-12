@@ -231,7 +231,7 @@ def _geovi_entropy_correction(
         return _ravel(lh.left_sqrt_metric(pos, t))
 
     def solve(w, scale):
-        # Target the residual relative to |scale| (the v of E v), not to the
+        # Target the residual relative to |scale| (the v of E v, or g), not to the
         # possibly much larger |w|. For ill-conditioned Λ̄, CG usually ends on
         # its rounding stop above this target, but the leftover residual lies
         # in stiff directions that Λ̄⁻¹ damps (checked against dense solves in
@@ -909,7 +909,9 @@ def estimate_evidence_lower_bound(
           for MGVI samples: same expectation, as :math:`g(\\xi_i) \\sim
           \\mathcal{N}(0, \\bar\\Lambda)`, but the quadratic part of :math:`H`
           cancels per sample, so its standard error is much smaller. For
-          linear models it equals `elbo_cv`. `geovi_elbo_cv_se` is its
+          linear models it equals `elbo_cv`. With `point_estimates` it covers
+          the sampled block and carries the same Laplace term of the
+          point-estimated block as `elbo_cv`. `geovi_elbo_cv_se` is its
           standard error over antithetic pairs (probe noise included),
           combined with the SLQ error of the trace-log as `elbo_cv_se`; the
           truncation error of :math:`\\Delta` is not part of it. There are no
