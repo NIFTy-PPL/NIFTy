@@ -33,6 +33,11 @@ Change categories:
     of the geoVI map. The new `geovi_entropy_correction` estimates that
     second-order term with Hutchinson probes and reports its standard error;
     it is not added to `elbo_mean` (#475).
+  - With `geovi_entropy_probes > 0`, `estimate_evidence_lower_bound` also
+    returns `geovi_elbo_cv`, the mean of the geoVI log importance weights,
+    with `geovi_elbo_cv_se`. It has the expectation of
+    `elbo_mean + geovi_entropy_correction` but, like `elbo_cv` for MGVI
+    samples, a much smaller standard error (#476).
 - Changes
   - `estimate_evidence_lower_bound` raises a `ValueError` for `Samples`
     without samples instead of returning a NaN ELBO (#474).

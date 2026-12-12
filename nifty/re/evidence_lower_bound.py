@@ -203,10 +203,12 @@ def _make_data_operator(likelihood, position, metric_jit):
 def _geovi_entropy_correction(
     likelihood, samples, point_estimates, n_probes, antithetic, metric_jit
 ):
-    """Per-sample estimates of log det Λ̄ - log det G(ξᵢ) for geoVI samples.
+    """Per-sample estimates of log det Λ̄ - log det G(ξᵢ) for geoVI samples,
+    and the quadratic terms gᵢᵀ Λ̄⁻¹ gᵢ of their log density.
 
-    G(ξ) = 1 + Āᵀ ∂T(ξ) is the Jacobian of the geoVI map at ξ, Ā = ∂T(ξ̄), and
-    Λ̄ = G(ξ̄). With G(ξᵢ) = Λ̄ (1 + Eᵢ), Eᵢ = Λ̄⁻¹ Āᵀ (∂T(ξᵢ) - Ā), the
+    g(ξ) = ξ - ξ̄ + Āᵀ (T(ξ) - T(ξ̄)) is the geoVI map (as in
+    `evi._nonlinear_residual_vg`), G(ξ) = 1 + Āᵀ ∂T(ξ) its Jacobian at ξ,
+    Ā = ∂T(ξ̄), and Λ̄ = G(ξ̄). With G(ξᵢ) = Λ̄ (1 + Eᵢ), Eᵢ = Λ̄⁻¹ Āᵀ (∂T(ξᵢ) - Ā), the
     difference is -log det(1 + Eᵢ) ≈ -tr Eᵢ + tr Eᵢ² / 2, estimated with
     `n_probes` Rademacher probes, shared by the two members of an antithetic
     pair so the first-order probe noise cancels in the pair mean.
@@ -228,21 +230,22 @@ def _geovi_entropy_correction(
     def lsm(t):
         return _ravel(lh.left_sqrt_metric(pos, t))
 
-    def apply_e(x, v):
-        w = lsm(tree_map(jnp.subtract, rsm(x, v), rsm(pos, v)))
-        # Target the residual relative to |v|, not to the possibly much larger
-        # |w|. For ill-conditioned Λ̄, CG usually ends on its rounding stop
-        # above this target, but the leftover residual lies in stiff directions
-        # that Λ̄⁻¹ damps (checked against dense solves in the tests). CG's
-        # fallback maxiter without its cap of 200.
+    def solve(w, scale):
+        # Target the residual relative to |scale| (the v of E v), not to the
+        # possibly much larger |w|. For ill-conditioned Λ̄, CG usually ends on
+        # its rounding stop above this target, but the leftover residual lies
+        # in stiff directions that Λ̄⁻¹ damps (checked against dense solves in
+        # the tests). CG's fallback maxiter without its cap of 200.
         tol = jnp.finfo(pos_flat.dtype).eps ** 0.5
-        y, info = conjugate_gradient.static_cg(
+        return conjugate_gradient.static_cg(
             lambda y: y + lsm(rsm(pos, y)),
             w,
-            resnorm=tol * jnp.linalg.norm(v),
+            resnorm=tol * jnp.linalg.norm(scale),
             maxiter=20 * pos_flat.size,
         )
-        return y, info
+
+    def apply_e(x, v):
+        return solve(lsm(tree_map(jnp.subtract, rsm(x, v), rsm(pos, v))), v)
 
     def estimate(x, probes):
         def one(z):
@@ -251,7 +254,10 @@ def _geovi_entropy_correction(
             return -z @ ez + 0.5 * (z @ eez), jnp.maximum(info1, info2)
 
         est, info = jax.vmap(one)(probes)
-        return jnp.mean(est), jnp.max(info)
+        t = tree_map(jnp.subtract, lh.transformation(x), lh.transformation(pos))
+        g = _ravel(x) - pos_flat + lsm(t)
+        y, info_g = solve(g, g)
+        return jnp.mean(est), g @ y, jnp.maximum(jnp.max(info), info_g)
 
     estimate = _parse_jit(metric_jit)(estimate)
     # A stream disjoint from the default SLQ probes, so the two errors are independent.
@@ -264,11 +270,11 @@ def _geovi_entropy_correction(
             key, (n_probes, pos_flat.size), dtype=pos_flat.dtype
         )
         x = likelihood.freeze(point_estimates=point_estimates, primals=s)[1]
-        est, info = estimate(x, probes)
+        est, quad, info = estimate(x, probes)
         if info > 0:  # -1 is CG's rounding stop on an SPD operator
-            logger.warning(f"geoVI entropy correction: CG did not converge ({info}).")
-        out.append(float(est))
-    return np.array(out)
+            logger.warning(f"geoVI log-weight terms: CG did not converge ({info}).")
+        out.append((float(est), float(quad)))
+    return np.array(out).T
 
 
 def _eigsh(
@@ -755,7 +761,8 @@ def estimate_evidence_lower_bound(
         point estimates.
     geovi_entropy_probes : int
         Number of Rademacher probes per sample for the opt-in geoVI entropy
-        diagnostic `geovi_entropy_correction`; 0 (default) skips it. The
+        diagnostic `geovi_entropy_correction` and the geoVI control-variate
+        ELBO `geovi_elbo_cv`; 0 (default) skips them. The
         ELBO above uses the MGVI entropy :math:`-\\frac12 \\log\\det\\bar\\Lambda`
         at the expansion point :math:`\\bar\\xi`. For geoVI samples, the exact
         entropy adds :math:`\\Delta = \\log\\det\\bar\\Lambda - \\langle
@@ -773,14 +780,15 @@ def estimate_evidence_lower_bound(
         series needs the eigenvalues of :math:`E_i` well inside the unit
         circle; for strongly nonlinear models the truncation error is not
         part of the SE and can exceed it. Each probe costs two CG solves with
-        :math:`\\bar\\Lambda` per sample. They are unpreconditioned: at high
+        :math:`\\bar\\Lambda` per sample, and `geovi_elbo_cv` one more per
+        sample. They are unpreconditioned: at high
         signal-to-noise each can take up to 20 metric applications per sampled
         dof, and a warning is logged when a solve hits that limit.
         The samples must be geoVI samples drawn at `samples.pos` (the
         expansion point). `optimize_kl` returns samples drawn at the previous
         iterate; redraw them at `samples.pos` (e.g. with `draw_residual`) to be
-        safe. MGVI samples (whose entropy above is exact) give a meaningless
-        value. With point estimates, :math:`\\Delta` covers the sampled block
+        safe. MGVI samples (whose entropy above is exact) give meaningless
+        values. With point estimates, :math:`\\Delta` covers the sampled block
         only. Requires float64 latents: in single precision the CG solves stop
         early and the result is wrong.
 
@@ -867,7 +875,8 @@ def estimate_evidence_lower_bound(
           the `_se` keys are NaN for a single pair or sample. The keys are
           valid only for linear (MGVI) samples: for geoVI samples,
           :math:`\\log q` needs the per-sample :math:`\\log|\\det \\partial g
-          / \\partial \\xi|`, which is not included. A warning is logged
+          / \\partial \\xi|`, which is not included; see `geovi_elbo_cv`.
+          A warning is logged
           unless the samples are exact antithetic pairs with pair keys. With
           truncated CG, or with residuals drawn at an earlier position (as
           `optimize_kl` returns them, moved to the position after the last
@@ -886,6 +895,26 @@ def estimate_evidence_lower_bound(
           `mc_se`), and the total standard error of the corrected
           `elbo_mean + geovi_entropy_correction`, which combines the
           per-sample sums with `slq_se` like `elbo_se`.
+        - `geovi_elbo_cv`, `geovi_elbo_cv_se`: returned when
+          `geovi_entropy_probes > 0`. The control-variate ELBO for geoVI
+          samples, the mean of :math:`\\log w_i = -H(\\xi_i) + \\frac12
+          g_i^\\dagger \\bar\\Lambda^{-1} g_i - \\frac12 \\log\\det\\bar\\Lambda
+          + \\Delta_i`, i.e. :math:`\\log p(d, \\xi_i) - \\log q(\\xi_i)` for
+          the geoVI density :math:`q(\\xi) = \\mathcal{N}(g(\\xi); 0,
+          \\bar\\Lambda)\\,|\\det G(\\xi)|`. Here :math:`g(\\xi) = \\xi -
+          \\bar\\xi + \\bar A^\\dagger(T(\\xi) - T(\\bar\\xi))` is the geoVI map,
+          whose Jacobian is :math:`G`, and :math:`\\Delta_i` the per-sample
+          probe estimate behind `geovi_entropy_correction`. It relates to
+          `elbo_mean + geovi_entropy_correction` as `elbo_cv` to `elbo_mean`
+          for MGVI samples: same expectation, as :math:`g(\\xi_i) \\sim
+          \\mathcal{N}(0, \\bar\\Lambda)`, but the quadratic part of :math:`H`
+          cancels per sample, so its standard error is much smaller. For
+          linear models it equals `elbo_cv`. `geovi_elbo_cv_se` is its
+          standard error over antithetic pairs (probe noise included),
+          combined with the SLQ error of the trace-log as `elbo_cv_se`; the
+          truncation error of :math:`\\Delta` is not part of it. There are no
+          geoVI counterparts of `kl_gap` and `log_evidence_is`: the probe
+          noise of :math:`\\Delta_i` would bias statistics of :math:`w_i`.
 
     Warning
     -------
@@ -1351,7 +1380,7 @@ def estimate_evidence_lower_bound(
         )
     stats.update(_log_weight_stats(log_w, antithetic, 0.5 * slq_remainder_se))
     if geovi_entropy_probes:
-        delta = _geovi_entropy_correction(
+        delta, quad_geo = _geovi_entropy_correction(
             likelihood,
             samples,
             point_estimates,
@@ -1364,6 +1393,12 @@ def estimate_evidence_lower_bound(
         stats["geovi_entropy_correction"] = float(np.mean(delta))
         stats["geovi_entropy_correction_se"] = float(se(delta))
         stats["geovi_elbo_se"] = float(np.hypot(se(elbo_samples + delta), slq_elbo_se))
+        # log w with q = N(g(ξ); 0, Λ̄) |det G(ξ)| in place of N(ξ̄, Λ̄⁻¹)
+        log_w_geo = log_w + 0.5 * (quad_geo - quad) + delta
+        stats["geovi_elbo_cv"] = float(np.mean(log_w_geo))
+        stats["geovi_elbo_cv_se"] = float(
+            np.hypot(se(log_w_geo), 0.5 * slq_remainder_se)
+        )
     if verbose:
         trace_msg = (
             f"\nTrace-log decomposition (in log units)"
@@ -1409,6 +1444,8 @@ def estimate_evidence_lower_bound(
                 f"\ngeoVI entropy correction (not in ELBO mean): "
                 f"{stats['geovi_entropy_correction']:.4e} "
                 f"(SE {stats['geovi_entropy_correction_se']:.2e})"
+                f"\ngeoVI control-variate ELBO: {stats['geovi_elbo_cv']:.4e} "
+                f"(se {stats['geovi_elbo_cv_se']:.4e})"
             )
         logger.info(s)
 

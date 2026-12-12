@@ -1724,12 +1724,24 @@ def _geovi_problem(point_estimates):
     logdet = lambda x: np.linalg.slogdet(np.asarray(jax.jacfwd(g)(x)))[1]
     liquid = lambda s: ravel(lh.freeze(point_estimates=point_estimates, primals=s)[1])
     exact = np.array([logdet(p_flat) - logdet(liquid(s)) for s in samples])
-    return lh, samples, exact
+
+    # Exact log p(d, ξ) - log q(ξ) for q = N(g(ξ) - g(ξ̄); 0, Λ̄) |det G(ξ)|, with the
+    # full metric's log det as trace-log (Laplace term of a point-estimated block).
+    lam = np.asarray(jax.jacfwd(g)(p_flat))  # Λ̄ on the sampled block
+    pos_flat, unravel_full = jax.flatten_util.ravel_pytree(pos)
+    J = np.asarray(jax.jacfwd(lambda x: lh.transformation(unravel_full(x)))(pos_flat))
+    logdet_m = np.linalg.slogdet(np.eye(pos_flat.size) + J.T @ J)[1]
+    log_w = []
+    for s, d_i in zip(samples, exact):
+        g_i = np.asarray(g(liquid(s)) - g(p_flat))
+        energy = float(lh(s)) + 0.5 * np.sum(np.asarray(ravel(s)) ** 2)
+        log_w.append(-energy + 0.5 * g_i @ np.linalg.solve(lam, g_i) - 0.5 * logdet_m)
+    return lh, samples, exact, np.array(log_w) + exact
 
 
 @pmp("point_estimates", [(), ("b",)])
 def test_elbo_geovi_entropy_correction_matches_exact(point_estimates):
-    lh, samples, exact = _geovi_problem(point_estimates)
+    lh, samples, exact, _ = _geovi_problem(point_estimates)
     _, stats = jft.estimate_evidence_lower_bound(
         lh,
         samples,
@@ -1746,7 +1758,28 @@ def test_elbo_geovi_entropy_correction_matches_exact(point_estimates):
     assert abs(est - np.mean(exact)) < 2 * se  # 1 SE would hinge on the probe draw
 
 
-def test_elbo_geovi_entropy_correction_vanishes_for_linear_model():
+@pmp("point_estimates", [(), ("b",)])
+def test_elbo_geovi_elbo_cv_matches_exact_log_weights(point_estimates):
+    lh, samples, delta, log_w = _geovi_problem(point_estimates)
+    _, stats = jft.estimate_evidence_lower_bound(
+        lh,
+        samples,
+        1,
+        compute_all=True,
+        point_estimates=point_estimates,
+        geovi_entropy_probes=16,
+        output_directory=None,
+        verbose=False,
+    )
+    # Same samples and an exact trace-log: only the probe error of Δ remains,
+    # besides CG rounding in gᵀΛ̄⁻¹g (~1e-8).
+    probe_error = stats["geovi_entropy_correction"] - np.mean(delta)
+    assert_allclose(stats["geovi_elbo_cv"] - np.mean(log_w), probe_error, atol=1e-6)
+    assert stats["geovi_elbo_cv_se"] < 0.2 * stats["mc_se"]  # measured 0.07, 0.06
+
+
+@pmp("analytic_prior_term", [False, True])
+def test_elbo_geovi_entropy_correction_vanishes_for_linear_model(analytic_prior_term):
     likelihood, _, post_mean, _ = _wiener_filter()
     res = 0.3 * np.random.default_rng(3).standard_normal((3, post_mean.size))
     samples = _antithetic(post_mean, res, random.split(random.PRNGKey(0), 3))
@@ -1755,6 +1788,7 @@ def test_elbo_geovi_entropy_correction_vanishes_for_linear_model():
         samples,
         3,
         trace_log_method="slq",
+        analytic_prior_term=analytic_prior_term,
         geovi_entropy_probes=4,
         output_directory=None,
         verbose=False,
@@ -1763,6 +1797,8 @@ def test_elbo_geovi_entropy_correction_vanishes_for_linear_model():
     assert stats["geovi_entropy_correction_se"] == 0.0
     assert stats["slq_se"] > 0.0
     assert_allclose(stats["geovi_elbo_se"], stats["elbo_se"], rtol=1e-12)
+    assert_allclose(stats["geovi_elbo_cv"], stats["elbo_cv"], rtol=1e-10)
+    assert_allclose(stats["geovi_elbo_cv_se"], stats["elbo_cv_se"], rtol=1e-8)
     _, default = jft.estimate_evidence_lower_bound(
         likelihood, samples, 3, trace_log_method="slq", verbose=False
     )
@@ -1796,20 +1832,27 @@ def test_elbo_geovi_entropy_correction_solves_ill_conditioned_metric():
     samples = _antithetic(pos, res, random.split(random.PRNGKey(0), n_pairs))
 
     elbo_module = importlib.import_module("nifty.re.evidence_lower_bound")
-    est = elbo_module._geovi_entropy_correction(lh, samples, (), n_probes, True, True)
+    est, quad = elbo_module._geovi_entropy_correction(
+        lh, samples, (), n_probes, True, True
+    )
 
     jac = jax.jacfwd(lh.transformation)
     A = np.asarray(jac(pos))
     Lam = np.eye(n) + A.T @ A
     keys = random.split(random.fold_in(random.PRNGKey(0), 1), len(samples))
-    dense = []
+    dense, dense_quad = [], []
     for i, s in enumerate(samples):
         E = np.linalg.solve(Lam, A.T @ (np.asarray(jac(s)) - A))
         z = np.asarray(random.rademacher(keys[i // 2], (n_probes, n), jnp.float64))
         dense.append(
             np.mean(-np.sum(z * (z @ E.T), 1) + 0.5 * np.sum(z * (z @ (E @ E).T), 1))
         )
+        g = np.asarray(s - pos) + A.T @ np.asarray(
+            lh.transformation(s) - lh.transformation(pos)
+        )
+        dense_quad.append(g @ np.linalg.solve(Lam, g))
     assert_allclose(est, dense, rtol=1e-5)
+    assert_allclose(quad, dense_quad, rtol=1e-7)  # measured <= 3e-9
 
 
 def test_elbo_geovi_elbo_se_uses_per_sample_sums(monkeypatch):
@@ -1818,7 +1861,12 @@ def test_elbo_geovi_elbo_se_uses_per_sample_sums(monkeypatch):
     samples = _antithetic(post_mean, res, random.split(random.PRNGKey(0), 3))
     delta = np.array([0.5, -0.4, 0.1, 0.3, -0.2, 0.6])
     elbo_module = importlib.import_module("nifty.re.evidence_lower_bound")
-    monkeypatch.setattr(elbo_module, "_geovi_entropy_correction", lambda *a, **k: delta)
+    real = elbo_module._geovi_entropy_correction
+    monkeypatch.setattr(
+        elbo_module,
+        "_geovi_entropy_correction",
+        lambda *a, **k: (delta, real(*a, **k)[1]),
+    )
     elbo, stats = jft.estimate_evidence_lower_bound(
         likelihood,
         samples,
@@ -1833,3 +1881,7 @@ def test_elbo_geovi_elbo_se_uses_per_sample_sums(monkeypatch):
     assert_allclose(stats["geovi_entropy_correction_se"], pair_se(delta))
     expected = np.hypot(pair_se(elbo + delta), stats["slq_se"])
     assert_allclose(stats["geovi_elbo_se"], expected, rtol=1e-12)
+    # Linear model: the geoVI log-weights are the constant MGVI ones plus Δ.
+    assert_allclose(stats["geovi_elbo_cv"], stats["elbo_cv"] + np.mean(delta))
+    expected = np.hypot(pair_se(delta), stats["slq_se"])
+    assert_allclose(stats["geovi_elbo_cv_se"], expected, rtol=1e-8)
