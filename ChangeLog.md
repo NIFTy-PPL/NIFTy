@@ -33,6 +33,13 @@ Change categories:
     of the geoVI map. The new `geovi_entropy_correction` estimates that
     second-order term with Hutchinson probes and reports its standard error;
     it is not added to `elbo_mean` (#475).
+  - Add `nifty.re.num.lanczos.lanczos_eigsh`, a thick-restart Lanczos
+    solver in JAX for the largest eigenpairs of a symmetric operator, with
+    full reorthogonalization, ARPACK's convergence test, locking into chunks
+    that are allocated as they fill, an in-place basis of `ncv + 1` vectors,
+    one jitted call per restart cycle, a callback after each chunk, Ritz
+    residuals, warm starts and float32 support at full matmul precision
+    (#477).
 - Changes
   - `estimate_evidence_lower_bound` raises a `ValueError` for `Samples`
     without samples instead of returning a NaN ELBO (#474).

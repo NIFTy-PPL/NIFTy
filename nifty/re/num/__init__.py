@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: GPL-2.0+ OR BSD-2-Clause
 
 from .lanczos import (
+    lanczos_eigsh,
     lanczos_tridiag,
     stochastic_logdet_from_lanczos,
     stochastic_lq_logdet,

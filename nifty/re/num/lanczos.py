@@ -1,10 +1,12 @@
 # SPDX-License-Identifier: GPL-2.0+ OR BSD-2-Clause
 from __future__ import annotations
 
+from functools import partial
 from typing import Callable, Dict, Optional, Tuple, Union
 
 import jax
 import jax.numpy as jnp
+import numpy as np
 from jax import lax
 from jax import random
 
@@ -121,6 +123,337 @@ def stochastic_lq_logdet(
         reorthogonalize="full",
     )
     return result["estimate"]
+
+
+def lanczos_eigsh(
+    mat: Matvec,
+    v0: Array,
+    k: int,
+    *,
+    ncv: Optional[int] = None,
+    chunk: Optional[int] = None,
+    tol: float = 0.0,
+    maxiter: Optional[int] = None,
+    callback: Optional[Callable] = None,
+):
+    """Largest eigenpairs of a symmetric operator by thick-restart Lanczos.
+
+    Matrix-free counterpart of ``scipy.sparse.linalg.eigsh(A, k, which="LA")``
+    in JAX (Wu & Simon 2000; for symmetric operators equivalent to ARPACK's
+    implicitly restarted Lanczos with exact shifts and to Krylov-Schur).
+    Converged pairs are locked: they leave the Lanczos basis for a separate
+    store that grows in chunks of `chunk` vectors, and every new Lanczos
+    vector is orthogonalized twice (classical Gram-Schmidt) against both. A
+    vector that is numerically in their span is replaced by a random one, as
+    in ARPACK. Each restart cycle is one jitted call that updates the basis
+    and the current chunk in place; the loop over the cycles runs in Python,
+    so `callback` can save, log or stop after each chunk. All products of
+    vectors use ``lax.Precision.HIGHEST``, so float32 solves keep their
+    precision on GPUs that default to TF32; in float32, the second
+    Gram-Schmidt pass sums its products in float64 if x64 is enabled, which
+    keeps the basis orthogonal to a few eps also at large n.
+
+    As for ARPACK, the Krylov space of one start vector holds one copy of a
+    repeated eigenvalue; further copies grow in from rounding errors and
+    random restarts only. Copies of an exactly repeated eigenvalue among the
+    wanted ones can therefore be missed, and smaller eigenvalues returned in
+    their place with small residuals, when the solve converges first; ARPACK
+    in batches, each from a new random vector, is more robust there. With
+    ``tol=0`` and a small `ncv`, such copies can also stall the solve until
+    `maxiter`; a small positive `tol` or a larger `ncv` avoids that.
+
+    Parameters
+    ----------
+    mat :
+        Symmetric linear map on flat vectors of the shape and dtype of `v0`;
+        it is traced once per solve. Arrays it closes over are passed to the
+        compiled restart cycle as arguments, not compiled into it (except
+        those closed over inside a jitted function). If it returns non-finite
+        values, the solve raises a `FloatingPointError`.
+    v0 :
+        Start vector of shape ``(n,)``. Its real floating dtype is the working
+        precision. A stack of shape ``(p, n)`` is a warm start: its rows are
+        normalized and summed, so the first ``p`` Lanczos steps span them if
+        they are (close to) eigenvectors of `mat`.
+    k :
+        Number of wanted eigenpairs, ``k < n``.
+    ncv :
+        Number of Lanczos basis vectors, ``chunk < ncv <= n``. The basis is
+        one ``(ncv + 1, n)`` array; with the locked pairs, the solver holds
+        ``ncv + 1`` vectors plus the allocated chunks. Defaults to ARPACK's
+        ``min(n, max(2 * chunk + 1, 20))``.
+    chunk :
+        Locked pairs are stored in ``(chunk, n)`` arrays, allocated as they
+        fill, and at most `chunk` pairs are sought at a time. Defaults to `k`.
+        The compiled restart cycle grows with the number of chunks: hundreds
+        of chunks take long to compile.
+    tol :
+        ARPACK's convergence test: a Ritz pair (θ, y) converges once its
+        Lanczos residual estimate is at most ``tol * max(eps**(2/3), |θ|)``.
+        Zero means the machine precision ``eps`` of the dtype. Converged pairs
+        are locked as a leading block: a converged pair below an unconverged
+        one waits, as the latter may still be overtaken by an eigenvalue the
+        basis has not resolved.
+    maxiter :
+        Maximum number of restarts. Defaults to ``10 * n`` as in SciPy.
+    callback :
+        Called as ``callback(eigenvalues, eigenvectors, info)``, with the
+        return values for all pairs locked so far, each time a chunk is full
+        and when the solve ends. If it returns true, the solve stops.
+
+    Returns
+    -------
+    eigenvalues :
+        NumPy array of the ``n_converged <= k`` converged eigenvalues, in
+        descending order; fewer than `k` if `maxiter` or `callback` ended the
+        solve early.
+    eigenvectors :
+        NumPy array of shape ``(n_converged, n)``, one orthonormal eigenvector
+        per row, in the same order.
+    info :
+        ``n_converged``, ``n_matvec``, ``n_restarts`` and ``residuals``, the
+        norms ``||A y - θ y||`` of the returned pairs from the Lanczos
+        relation when they were locked, including their coupling to pairs
+        locked earlier, up to rounding errors of order ``eps * ||A||``.
+    """
+    v0 = jnp.asarray(v0)
+    if v0.ndim == 2:
+        v0 = jnp.sum(v0 / jnp.linalg.norm(v0, axis=1, keepdims=True), axis=0)
+    if v0.ndim != 1 or not jnp.issubdtype(v0.dtype, jnp.floating):
+        raise ValueError("v0 must be a real vector or a stack of real vectors")
+    if not np.isfinite(norm := float(jnp.linalg.norm(v0))) or norm == 0:
+        raise ValueError("v0 must be finite and nonzero")
+    n, dtype = v0.shape[0], v0.dtype
+    b = k if chunk is None else chunk
+    m = min(n, max(2 * b + 1, 20)) if ncv is None else ncv
+    if not (0 < b <= k < n and b < m <= n):
+        raise ValueError(
+            "need 0 < chunk <= k < n and chunk < ncv <= n; "
+            f"got k={k}, chunk={b}, ncv={m}, n={n}"
+        )
+    maxiter = 10 * n if maxiter is None else maxiter
+    eps = jnp.finfo(dtype).eps
+    tol = eps if tol <= 0 else tol
+    # ARPACK's nev adjustment in dsaup2 for a single wanted pair.
+    keep_one = m // 2 if m >= 6 else min(2, m - 1)
+    rows = jnp.arange(m + 1)
+    cols = max(1, n // (m + 1))  # restart temporaries of about one vector
+    key = random.PRNGKey(0)
+    dot = partial(jnp.dot, precision=lax.Precision.HIGHEST)
+    # XLA's matrix-vector products sum in the working precision, which in
+    # float32 leaves the basis only about sqrt(n) eps orthogonal. The second
+    # Gram-Schmidt pass, which sets the orthogonality, sums its products in
+    # float64 instead, where enabled.
+    wide = jnp.float64 if jax.config.jax_enable_x64 else dtype
+
+    def exact(X, w):
+        if jnp.finfo(dtype).bits >= 64:
+            return dot(X, w)
+        return jnp.sum((X * w).astype(wide), axis=-1).astype(dtype)
+
+    # Arrays closed over by a jitted function become constants of its
+    # program: hand those of mat to the cycle as arguments instead.
+    closed = jax.make_jaxpr(mat)(v0)
+    consts = [jnp.asarray(c) for c in closed.consts]
+
+    def cycle(V, tail, head, T, C, j0, nlock, it, consts):
+        # One restart cycle. V: (m + 1, n) Lanczos basis, rows < j0 kept Ritz
+        # vectors and row j0 the residual. head: the n_chunks - 1 slots for
+        # full chunks of locked vectors, of which the first nlock // b are
+        # filled (the others stand in for them, so that one compilation
+        # serves the whole solve); tail: the current chunk, rows < nt locked.
+        # C: couplings x^T A v of the locked vectors x to the basis, which
+        # locking leaves out of T; they only enter the reported residuals.
+        nt = nlock % b
+        filled = [i < nlock // b for i in range(len(head))]
+        tail_rows = jnp.arange(b) < nt
+
+        def orthogonalize(w, V, j):
+            # Two classical Gram-Schmidt passes against the locked vectors and
+            # basis rows 0..j. If the second pass still removes a large part
+            # (DGKS), w is in their span.
+            coefs = []
+            zeros_b = jnp.zeros(b, dtype)
+            for vdot in (dot, exact):
+                hl = [
+                    lax.cond(f, lambda H: vdot(H, w), lambda H: zeros_b, H)
+                    for f, H in zip(filled, head)
+                ]
+                ht = jnp.where(tail_rows, vdot(tail, w), 0)
+                hv = jnp.where(rows <= j, vdot(V, w), 0)
+                w = w - dot(hv, V) - dot(ht, tail)
+                # Chained through w, so that XLA does not keep one vector per
+                # chunk alive at once.
+                for f, c, H in zip(filled, hl, head):
+                    w = lax.cond(f, lambda w: w - dot(c, H), lambda w: w, w)
+                # The tail's coefficients go to the rows of its slot.
+                hl = jnp.concatenate(hl + [zeros_b])
+                hl = lax.dynamic_update_slice(hl, ht, (nlock - nt,))
+                coefs.append((hl, hv, jnp.linalg.norm(w)))
+            (l1, h1, b1), (l2, h2, b2) = coefs
+            return w, l1 + l2, h1 + h2, b2, b2 <= 0.717 * b1
+
+        def fresh(V, j, salt):
+            # A random unit vector orthogonal to the locked vectors and basis
+            # rows 0..j, as ARPACK continues; zero if they span the space.
+            r = random.fold_in(key, it * (m + 1) + salt)
+            r = random.uniform(r, (n,), dtype, -1, 1)
+            r, *_, rn, empty = orthogonalize(r, V, j)
+            return jnp.where(empty, 0, r / jnp.where(empty, 1, rn)), empty
+
+        # The branches of lax.cond only read the basis; updating it inside
+        # them would make XLA copy it. After a cycle that exhausted the space,
+        # the start row is zero: start afresh.
+        v, dead = lax.cond(
+            jnp.any(V[j0] != 0),
+            lambda _: (V[j0], jnp.zeros((), bool)),
+            lambda _: fresh(V, j0 - 1, m),
+            None,
+        )
+        V = V.at[j0].set(v)
+
+        def lanczos_step(j, carry):
+            V, T, C, _, jd = carry
+            w = jax.core.eval_jaxpr(closed.jaxpr, consts, V[j])[0]
+            w = jnp.asarray(w, dtype=dtype)
+            w, hl, h, bn, in_span = orthogonalize(w, V, j)
+
+            def restart_here(_):
+                r, empty = fresh(V, j, j)
+                return r, jnp.zeros_like(bn), empty
+
+            v, bn, empty = lax.cond(
+                in_span, restart_here, lambda _: (w / bn, bn, jnp.zeros((), bool)), None
+            )
+            T = T.at[j, j].set(h[j])
+            T = T.at[j, j + 1].set(bn, mode="drop").at[j + 1, j].set(bn, mode="drop")
+            jd = jnp.where(empty, jnp.minimum(jd, j + 1), jd)
+            return V.at[j + 1].set(v), T, C.at[:, j].set(hl), bn, jd
+
+        jd = jnp.where(dead, j0, m + 1)  # rows from jd on are zero
+        beta = jnp.zeros((), dtype)
+        V, T, C, beta, jd = lax.fori_loop(j0, m, lanczos_step, (V, T, C, beta, jd))
+        idx = jnp.arange(m)
+        # Zero rows of an exhausted space hold no Ritz pairs: shift them below
+        # the spectrum so that eigh keeps them apart.
+        sentinel = 2 * (jnp.max(jnp.sum(jnp.abs(T), axis=1)) + 1)
+        theta, S = jnp.linalg.eigh(T - jnp.diag(jnp.where(idx < jd, 0, sentinel)))
+        theta, S = theta[::-1], S[:, ::-1]
+        # eigh returns arbitrary vectors for Ritz values that agree to rounding
+        # errors, which spreads the coupling to the residual over all copies
+        # of a repeated eigenvalue, so that none converges while further
+        # copies grow in. Rotate each such group so that only its last member
+        # couples (Krylov-Schur deflation). Neighbours within eps * max|θ|
+        # form a group; a wider threshold swept dense bands of unconverged
+        # values below a large eigenvalue into one group.
+        split = theta[:-1] - theta[1:] > eps * jnp.max(jnp.abs(theta))
+        group = jnp.cumsum(jnp.concatenate((jnp.zeros(1, split.dtype), split)))
+        same = (group[:, None] == group[None, :]).astype(dtype)
+        s = S[m - 1]
+        sign = jnp.where(s >= 0, 1, -1)
+        u = s + jnp.where(jnp.append(split, True), sign * jnp.sqrt(dot(same, s**2)), 0)
+        uu = dot(same, u**2)
+        H = jnp.eye(m, dtype=dtype) - 2 * same * jnp.outer(
+            u, u / jnp.where(uu > 0, uu, 1)
+        )
+        S, theta = dot(S, H), dot(H.T**2, theta)
+        res = jnp.abs(beta * S[m - 1])
+        conv = res <= tol * jnp.maximum(eps ** (2 / 3), jnp.abs(theta))
+        CS = dot(C, S)
+        res_full = jnp.sqrt(res**2 + jnp.sum(CS**2, axis=0))
+        # Lock a leading block of the wanted pairs (at most the room left in
+        # the current chunk), then keep ARPACK's dsaup2 number of Ritz vectors
+        # for the kw2 pairs wanted next: kw2 + min(converged, (m - kw2) // 2),
+        # where converged counts the locked pairs, as ARPACK's nconv does.
+        kw = jnp.minimum(b - nt, k - nlock)
+        t = jnp.sum(jnp.cumprod(conv & (idx < kw)))
+        kw2 = jnp.minimum(b - (nt + t) % b, k - nlock - t)
+        nc2 = nlock + jnp.sum(conv & (idx < t + kw2))
+        keep = jnp.where(kw2 == 1, keep_one, kw2 + jnp.minimum(nc2, (m - kw2) // 2))
+        keep = jnp.minimum(keep, jnp.minimum(jd, m) - t)  # live Ritz vectors only
+        keep = jnp.minimum(keep, m - 1).astype(j0.dtype)
+        # Ritz vectors 0..t-1 to the chunk, t..t+keep-1 to basis rows
+        # 0..keep-1 and the residual to row keep, one block of columns at a
+        # time, so that the basis and the chunk are updated in place.
+        Q = jnp.pad(S, ((0, 1), (0, 1))).at[m, m].set(1)
+        to_v = (
+            jnp.where((rows >= t) & (rows < t + keep), rows - t, m + 1).at[m].set(keep)
+        )
+        to_tail = jnp.where(rows < t, nt + rows, b)
+
+        def rotate(carry, start, size):
+            V, tail = carry
+            Vb = lax.dynamic_slice_in_dim(V, start, size, axis=1)
+            Y = dot(Q.T, Vb)
+            Tb = lax.dynamic_slice_in_dim(tail, start, size, axis=1)
+            Vb = Vb.at[to_v].set(Y, mode="drop")
+            Tb = Tb.at[to_tail].set(Y, mode="drop")
+            return (
+                lax.dynamic_update_slice_in_dim(V, Vb, start, axis=1),
+                lax.dynamic_update_slice_in_dim(tail, Tb, start, axis=1),
+            )
+
+        n_blocks, rest = divmod(n, cols)
+        V, tail = lax.fori_loop(
+            0, n_blocks, lambda i, c: rotate(c, i * cols, cols), (V, tail)
+        )
+        if rest:
+            V, tail = rotate((V, tail), n_blocks * cols, rest)
+        # Thick restart: the kept Ritz vectors couple to the residual only.
+        kept = idx < keep
+        pos = jnp.minimum(idx + t, m - 1)
+        coupling = jnp.where(kept, beta * S[m - 1][pos], 0)
+        T = jnp.diag(jnp.where(kept, theta[pos], 0))
+        T = T.at[keep].add(coupling).at[:, keep].add(coupling)
+        C = jnp.where(kept, CS[:, pos], 0)
+        return V, tail, T, C, beta, keep, t, theta, res_full
+
+    cycle = jax.jit(cycle, donate_argnums=(0, 1))
+    V = jnp.zeros((m + 1, n), dtype).at[0].set(v0 / norm)
+    T = jnp.zeros((m, m), dtype)
+    n_chunks = -(-k // b)
+    tail, C = jnp.zeros((b, n), dtype), jnp.zeros((n_chunks * b, m), dtype)
+    # Slots for the full chunks; until the first one is full, the empty ones
+    # point to one zero chunk, then to the first full one.
+    head = (jnp.zeros_like(tail),) * (n_chunks - 1)
+    host = []  # the full chunks as NumPy views
+    vals, res = np.zeros(0, dtype), np.zeros(0, dtype)
+    j0, it, nmv = 0, 0, 0
+
+    def result():
+        # The current chunk, unless it is a new empty one: no copy to the host.
+        chunks = host + ([np.asarray(tail)] if vals.size > len(host) * b else [])
+        order = np.argsort(-vals, kind="stable")
+        vecs = [chunks[i // b][i % b] for i in order]
+        info = {
+            "n_converged": vals.size,
+            "n_matvec": nmv,
+            "n_restarts": it,
+            "residuals": res[order],
+        }
+        return vals[order], np.stack(vecs) if vecs else np.zeros((0, n), dtype), info
+
+    while True:
+        out = cycle(V, tail, head, T, C, j0, vals.size, it, consts)
+        V, tail, T, C, beta, j1, t, theta, res_full = out
+        if not np.isfinite(beta):
+            raise FloatingPointError("lanczos_eigsh: mat returned non-finite values")
+        nmv, it, j0, t = nmv + m - j0, it + 1, int(j1), int(t)
+        vals = np.append(vals, np.asarray(theta[:t]))
+        res = np.append(res, np.asarray(res_full[:t]))
+        done = vals.size >= k or it >= maxiter
+        full = vals.size == (len(host) + 1) * b
+        if full and not done:
+            i = len(host)
+            if i == 0:  # free the zero chunk
+                head = (tail,) * len(head)
+            head = head[:i] + (tail,) + head[i + 1 :]
+            host.append(np.asarray(tail))
+            tail = jnp.zeros_like(tail)
+        if done or (full and callback is not None):
+            r = result()
+            if (callback is not None and callback(*r)) or done:
+                return r
 
 
 def _apply_f_safely(
