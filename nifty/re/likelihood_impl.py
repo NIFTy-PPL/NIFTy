@@ -556,15 +556,13 @@ class Categorical(Likelihood):
         norm_term = tree_map(
             partial(jnp.sum, axis=self.axis, keepdims=True), preds * tangents
         )
-        return preds * tangents - preds * sum(norm_term)
+        return preds * tangents - preds * norm_term
 
     def left_sqrt_metric(self, primals, tangents):
         from jax.nn import softmax
 
-        # FIXME: not sure if this is really the square root
         sqrtp = tree_map(partial(softmax, axis=self.axis), primals) ** 0.5
         norm_term = tree_map(
             partial(jnp.sum, axis=self.axis, keepdims=True), sqrtp * tangents
         )
-        norm_term = sum(norm_term)
         return sqrtp * (tangents - sqrtp * norm_term)
