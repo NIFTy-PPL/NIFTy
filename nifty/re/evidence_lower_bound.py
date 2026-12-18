@@ -18,7 +18,7 @@ from . import conjugate_gradient
 from .evi import Samples, _parse_jit
 from .likelihood import Likelihood, _parse_point_estimates
 from .logger import logger
-from .num.lanczos import _slq_gauss_radau
+from .num.lanczos import _slq_gauss_radau, lanczos_eigsh
 from .optimize_kl import _StandardHamiltonian as StandardHamiltonian
 from .tree_math.vector_math import vdot
 
@@ -271,6 +271,71 @@ def _geovi_entropy_correction(
     return np.array(out)
 
 
+def _lanczos_eigsh(
+    matvec,
+    size,
+    k,
+    chunk,
+    shift,
+    tol,
+    ncv,
+    eigenvalues,
+    eigenvectors,
+    stop,
+    save,
+    verbose,
+):
+    """`lanczos_eigsh` for `_eigsh`: the `k` next eigenpairs of A + shift in
+    chunks, with the columns of `eigenvectors` (resumed, with `eigenvalues`)
+    projected out. After each chunk, the cumulative eigensystem is passed to
+    `save`. `stop(eigenvalues)` is the number of cumulative eigenvalues to
+    keep where the solve ends, or 0 to go on."""
+    dtype = jax.eval_shape(matvec, jax.ShapeDtypeStruct((size,), jnp.float32)).dtype
+    Q = None if eigenvectors is None else jnp.asarray(eigenvectors.T, dtype)
+    dot = partial(jnp.dot, precision=jax.lax.Precision.HIGHEST)
+
+    def project(x):
+        return x if Q is None else x - dot(dot(Q, x), Q)
+
+    def op(x):
+        x = project(x)
+        return project(matvec(x) + shift * x)
+
+    def cumulative(vals, vecs):
+        vals, vecs = np.asarray(vals, np.float64) - shift, vecs.T
+        if eigenvalues is not None:
+            vals = np.concatenate((eigenvalues, vals))
+            vecs = np.hstack((eigenvectors, vecs))
+        # Chunks may run past the point where the solve stops.
+        n = stop(vals) or vals.size
+        return vals[:n], vecs[:, :n]
+
+    def callback(vals, vecs, info):
+        vals, vecs = cumulative(vals, vecs)
+        save(vals, vecs)
+        if verbose and vals.size:
+            residual = np.max(info["residuals"], initial=0) / (vals[0] + shift)
+            total = k + (0 if eigenvalues is None else eigenvalues.size)
+            logger.info(
+                f"Eigenvalue progress: {vals.size}/{total} from "
+                f"{info['n_matvec']} matvecs and {info['n_restarts']} restarts; "
+                f"largest Ritz residual {residual:.1e} of the largest eigenvalue."
+            )
+        return stop(vals) > 0
+
+    v0 = project(jax.random.normal(jax.random.PRNGKey(0), (size,), dtype))
+    vals, vecs, info = lanczos_eigsh(
+        op, v0, k, ncv=ncv, chunk=chunk, tol=tol, callback=callback
+    )
+    vals, vecs = cumulative(vals, vecs)
+    if info["n_converged"] < k and not stop(vals):
+        raise RuntimeError(
+            f"lanczos_eigsh converged {info['n_converged']} of {k} eigenpairs; "
+            "increase `tol`."
+        )
+    return vals, vecs
+
+
 def _eigsh(
     metric,
     metric_size,
@@ -281,6 +346,9 @@ def _eigsh(
     solver_shift=0.0,
     n_batches=10,
     tol=0.0,
+    eigensolver="arpack",
+    matvec=None,
+    ncv=None,
     early_stop=True,
     verbose=True,
     output_directory=None,
@@ -427,6 +495,38 @@ def _eigsh(
                 batch -= skip
                 skip = 0
             batches.append(batch)
+        ends = n_precomputed + np.cumsum(batches)
+
+        def stop(ev):
+            # Where the batches below would stop, for any chunk size.
+            for end in ends[ends <= ev.size]:
+                if (
+                    early_stop
+                    and abs(eigenvalue_shift - np.min(ev[:end])) < min_lh_eval
+                ):
+                    return end
+            return 0
+
+        if eigensolver == "lanczos":
+            return _lanczos_eigsh(
+                matvec,
+                metric_size,
+                sum(batches),
+                max(batches),
+                solver_shift,
+                tol,
+                ncv,
+                eigenvalues,
+                eigenvectors,
+                stop,
+                partial(
+                    _save_eigensystem,
+                    output_directory,
+                    save_eigensystem_prefix,
+                    verbose=verbose,
+                ),
+                verbose,
+            )
         solver_metric = (
             metric if solver_shift == 0.0 else _ShiftedMetric(metric, solver_shift)
         )
@@ -456,6 +556,7 @@ def _eigsh(
             eigvals, eigvecs = ssl.eigsh(
                 projected_metric,
                 k=batch,
+                ncv=ncv,
                 tol=tol,
                 return_eigenvectors=True,
                 which="LM",
@@ -501,7 +602,7 @@ def _eigsh(
                 pct = math.ceil(100.0 * done / n_eigenvalues)
                 logger.info(f"Eigenvalue progress: {done}/{n_eigenvalues} ({pct}%)")
 
-            if early_stop and abs(eigenvalue_shift - np.min(eigenvalues)) < min_lh_eval:
+            if stop(eigenvalues):
                 break
             # Project out subspace of already computed eigenvalues
             projector = _Projector(eigenvectors)
@@ -547,6 +648,8 @@ def estimate_evidence_lower_bound(
     min_lh_eval=1e-3,
     n_batches=10,
     tol=0.0,
+    eigensolver="arpack",
+    ncv=None,
     verbose=True,
     metric_jit=True,
     output_directory=None,
@@ -635,10 +738,38 @@ def estimate_evidence_lower_bound(
         The batch schedule is defined for the total `n_eigenvalues`; when
         resuming, the remaining work continues with the tail of this schedule.
         Only after completing one batch the early stopping criterion based on
-        `min_lh_eval` is checked for.
+        `min_lh_eval` is checked for. With `eigensolver="lanczos"`, the locked
+        eigenpairs are stored in chunks of the largest batch size, and the
+        eigensystem is saved and `min_lh_eval` checked after each chunk; the
+        eigenpairs past the batch where the check first holds are dropped,
+        so that both solvers stop at the same batch. Each chunk adds to the
+        compiled restart cycle: hundreds of batches take long to compile.
     tol : Optional[float]
         Tolerance on the eigenvalue calculation. Zero indicates machine
         precision. Default is 0.
+    eigensolver : {"arpack", "lanczos"}
+        "arpack" calls SciPy's `eigsh` on the host for each batch, with the
+        eigenvectors of earlier batches projected out. "lanczos" uses the
+        thick-restart Lanczos :func:`nifty.re.num.lanczos.lanczos_eigsh` on
+        the device: one solve with ARPACK's convergence test, in which
+        converged pairs are locked into chunks of the batch size instead of
+        projected out, so the Krylov space carries over from one batch to the
+        next. Each restart cycle is one jitted call, in the precision of the
+        operator (float32 for a float32 model); eigenvectors resumed from a
+        file are projected out, and `orthonormalize_*` apply to them only.
+        Unlike "arpack" in batches, each from a new random vector, it can
+        miss copies of an exactly repeated eigenvalue (for example of an
+        exactly diagonal metric) and return smaller eigenvalues in their
+        place, with small residuals and no warning, so a wrong ELBO; with
+        `tol=0` and a small `ncv`, such copies can also stall the solve until
+        its restart limit, which a small `tol` or a larger `ncv` avoids.
+        `compute_all` without resumed eigenpairs uses a dense
+        eigendecomposition either way. Default is "arpack".
+    ncv : Optional[int]
+        Number of Lanczos basis vectors per batch, larger than the batch
+        size. With "lanczos", `ncv + 1` vectors of the operator size plus the
+        locked chunks stay on the device. Default is ARPACK's
+        `min(n, max(2 * b + 1, 20))` for batches of `b` eigenvalues.
     verbose : Optional[bool]
         Print list of eigenvalues and summary of evidence calculation. Default
         is True.
@@ -928,6 +1059,8 @@ def estimate_evidence_lower_bound(
     trace_log_space = trace_log_space.lower()
     if trace_log_space not in ("auto", "signal", "data"):
         raise ValueError("trace_log_space must be 'auto', 'signal', or 'data'.")
+    if eigensolver not in ("arpack", "lanczos"):
+        raise ValueError("eigensolver must be 'arpack' or 'lanczos'.")
 
     if (
         not isinstance(geovi_entropy_probes, (int, np.integer))
@@ -1054,6 +1187,9 @@ def estimate_evidence_lower_bound(
         solver_shift=solver_shift,
         n_batches=n_batches,
         tol=tol,
+        eigensolver=eigensolver,
+        matvec=op_matvec,
+        ncv=ncv,
         early_stop=not compute_all,
         verbose=verbose,
         output_directory=output_directory,
@@ -1065,8 +1201,8 @@ def estimate_evidence_lower_bound(
         orthonormalize_threshold=orthonormalize_threshold,
         orthonormalize_n_probes=orthonormalize_n_probes,
     )
-    if eigenvalues is None:
-        eigenvalues = np.asarray([], dtype=np.float64)
+    # Sums over the eigenvalues in float64, also for single-precision solves.
+    eigenvalues = np.asarray([] if eigenvalues is None else eigenvalues, np.float64)
     if verbose:
         logger.info(
             f"\nComputed {eigenvalues.size} largest eigenvalues "

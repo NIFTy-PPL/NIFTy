@@ -288,7 +288,8 @@ def test_estimate_elbo_nifty_re_vs_nifty(seed):
     assert np.allclose(elbo, n_elbo_samples, atol=1e-8)
 
 
-def test_elbo_save_and_resume(tmp_path):
+@pmp("eigensolver", ["arpack", "lanczos"])
+def test_elbo_save_and_resume(tmp_path, eigensolver):
     likelihood, samples = _make_simple_likelihood_and_samples(seed=0, dim=3)
     output_directory = tmp_path / "eig"
 
@@ -297,6 +298,7 @@ def test_elbo_save_and_resume(tmp_path):
         samples,
         2,
         n_batches=2,
+        eigensolver=eigensolver,
         output_directory=str(output_directory),
         metric_jit=False,
     )
@@ -312,6 +314,7 @@ def test_elbo_save_and_resume(tmp_path):
         samples,
         2,
         n_batches=2,
+        eigensolver=eigensolver,
         metric_jit=False,
         resume_eigenvalues=eigvals,
         resume_eigenvectors=eigvecs,
@@ -1119,6 +1122,154 @@ def test_elbo_single_precision_under_x64():
         )[0]
         assert np.all(np.isfinite(exact[space])) and np.all(np.isfinite(slq[space]))
     assert_allclose(exact["data"], exact["signal"], rtol=1e-4)
+
+
+@pmp("dtype", [np.complex128, np.complex64])
+@pmp("method", ["eigsh", "slq"])
+@pmp("space", ["signal", "data"])
+def test_elbo_lanczos_eigensolver_matches_arpack(space, method, dtype):
+    # 54 relevant dofs, 9 eigenvalues in 3 batches: later batches project out
+    # the eigenvectors of earlier ones.
+    likelihood, samples = _make_complex_likelihood_and_samples(
+        60, 12, mixed=True, dtype=dtype
+    )
+    kw = dict(trace_log_method=method, trace_log_space=space, n_batches=3)
+    if method == "slq":
+        kw.update(slq_num_samples=4, slq_key=0)
+    out = {
+        solver: jft.estimate_evidence_lower_bound(
+            likelihood, samples, 9, eigensolver=solver, verbose=False, **kw
+        )
+        for solver in ("arpack", "lanczos")
+    }
+    tol = 1e-10 if dtype == np.complex128 else 1e-4
+    assert_allclose(out["lanczos"][0], out["arpack"][0], rtol=tol)
+    assert out["lanczos"][1].keys() == out["arpack"][1].keys()
+    for key, value in out["arpack"][1].items():
+        assert_allclose(out["lanczos"][1][key], value, rtol=tol, atol=tol, err_msg=key)
+
+
+def test_elbo_lanczos_saves_each_chunk_and_stops_early(tmp_path, monkeypatch):
+    # 60 eigenvalues in chunks of 10; the first below 1 + min_lh_eval = 21 is
+    # the 34th, so the solve stops after the fourth chunk.
+    lam = 1 + 100 * np.exp(-np.arange(300) / 20)
+    likelihood, samples = _make_linear_likelihood_and_samples(np.diag(np.sqrt(lam - 1)))
+    elbo_module = _elbo_module()
+    calls, saved = [], []
+    solve, save = elbo_module.lanczos_eigsh, elbo_module._save_eigensystem
+
+    def counted(op, v0, k, **kwargs):
+        calls.append((k, kwargs["chunk"]))
+        return solve(op, v0, k, **kwargs)
+
+    def recorded(directory, prefix, eigenvalues, eigenvectors, **kwargs):
+        saved.append(eigenvalues.size)
+        return save(directory, prefix, eigenvalues, eigenvectors, **kwargs)
+
+    monkeypatch.setattr(elbo_module, "lanczos_eigsh", counted)
+    monkeypatch.setattr(elbo_module, "_save_eigensystem", recorded)
+    jft.estimate_evidence_lower_bound(
+        likelihood,
+        samples,
+        60,
+        n_batches=6,
+        min_lh_eval=20.0,
+        eigensolver="lanczos",
+        output_directory=str(tmp_path),
+        verbose=False,
+    )
+    assert calls == [(60, 10)]
+    assert saved == [10, 20, 30, 40]
+    eigvals = np.load(tmp_path / "metric_signal_eigenvalues.npy")
+    assert_allclose(eigvals, lam[:40], rtol=1e-12)
+
+
+def test_elbo_lanczos_stops_at_the_same_batch_as_arpack(tmp_path):
+    # Batches [2] * 5 + [1] * 5, so chunks of 2; the first eigenvalue below
+    # 1 + min_lh_eval = 63 is the 11th, which ends a batch but not a chunk.
+    lam = 1 + 100 * np.exp(-np.arange(300) / 20)
+    likelihood, samples = _make_linear_likelihood_and_samples(np.diag(np.sqrt(lam - 1)))
+    out = {}
+    for solver in ("arpack", "lanczos"):
+        (tmp_path / solver).mkdir()
+        out[solver] = jft.estimate_evidence_lower_bound(
+            likelihood,
+            samples,
+            15,
+            n_batches=10,
+            min_lh_eval=62.0,
+            eigensolver=solver,
+            output_directory=str(tmp_path / solver),
+            verbose=False,
+        )
+        eigvals = np.load(tmp_path / solver / "metric_signal_eigenvalues.npy")
+        assert_allclose(eigvals, lam[:11], rtol=1e-10)
+    for key, value in out["arpack"][1].items():
+        assert_allclose(out["lanczos"][1][key], value, rtol=1e-10, err_msg=key)
+
+
+def test_elbo_lanczos_resumes_from_saved_eigenpairs(tmp_path):
+    # The resumed eigenvectors are projected out: the solve must not find
+    # their eigenvalues again.
+    lam = 1 + 100 * np.exp(-np.arange(300) / 20)
+    likelihood, samples = _make_linear_likelihood_and_samples(np.diag(np.sqrt(lam - 1)))
+    common = dict(min_lh_eval=1e-6, metric_jit=False, verbose=False)
+    jft.estimate_evidence_lower_bound(
+        likelihood, samples, 10, output_directory=str(tmp_path / "a"), **common
+    )
+    base = tmp_path / "a" / "metric_signal"
+    jft.estimate_evidence_lower_bound(
+        likelihood,
+        samples,
+        30,
+        eigensolver="lanczos",
+        resume_eigenvalues=np.load(f"{base}_eigenvalues.npy"),
+        resume_eigenvectors=np.load(f"{base}_eigenvectors.npy"),
+        output_directory=str(tmp_path / "b"),
+        **common,
+    )
+    eigvals = np.load(tmp_path / "b" / "metric_signal_eigenvalues.npy")
+    assert_allclose(eigvals, lam[:30], rtol=1e-12)
+
+
+@pmp("eigensolver", ["arpack", "lanczos"])
+def test_elbo_passes_ncv_to_the_eigensolver(eigensolver):
+    # 9 eigenvalues in 3 batches: both solvers need ncv > 3.
+    likelihood, samples = _make_simple_likelihood_and_samples(seed=8, dim=20)
+    with pytest.raises(ValueError, match="ncv"):
+        jft.estimate_evidence_lower_bound(
+            likelihood,
+            samples,
+            9,
+            n_batches=3,
+            eigensolver=eigensolver,
+            ncv=3,
+            verbose=False,
+        )
+
+
+def test_elbo_rejects_unknown_eigensolver():
+    likelihood, samples = _make_simple_likelihood_and_samples(seed=6, dim=3)
+    with pytest.raises(ValueError, match="eigensolver"):
+        jft.estimate_evidence_lower_bound(
+            likelihood, samples, 1, eigensolver="lobpcg", metric_jit=False
+        )
+
+
+def test_elbo_lanczos_eigensolver_raises_without_convergence(monkeypatch):
+    likelihood, samples = _make_simple_likelihood_and_samples(seed=7, dim=4)
+    elbo_module = _elbo_module()
+    solve = elbo_module.lanczos_eigsh
+
+    def unconverged(*args, **kwargs):
+        vals, vecs, info = solve(*args, **kwargs)
+        return vals, vecs, dict(info, n_converged=info["n_converged"] - 1)
+
+    monkeypatch.setattr(elbo_module, "lanczos_eigsh", unconverged)
+    with pytest.raises(RuntimeError, match="converged 1 of 2"):
+        jft.estimate_evidence_lower_bound(
+            likelihood, samples, 2, n_batches=1, eigensolver="lanczos", verbose=False
+        )
 
 
 def _make_point_estimate_problem(n_samples):

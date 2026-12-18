@@ -38,8 +38,11 @@ Change categories:
     full reorthogonalization, ARPACK's convergence test, locking into chunks
     that are allocated as they fill, an in-place basis of `ncv + 1` vectors,
     one jitted call per restart cycle, a callback after each chunk, Ritz
-    residuals, warm starts and float32 support at full matmul precision
-    (#477).
+    residuals, warm starts and float32 support at full matmul precision.
+    `estimate_evidence_lower_bound(..., eigensolver="lanczos")` computes the
+    exact eigenvalues of the trace-log with it, in chunks of the batch size,
+    instead of with SciPy's ARPACK `eigsh` (still the default); the new
+    `ncv` option sets the basis size of either solver (#477).
 - Changes
   - `estimate_evidence_lower_bound` raises a `ValueError` for `Samples`
     without samples instead of returning a NaN ELBO (#474).
