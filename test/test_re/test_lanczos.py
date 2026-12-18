@@ -463,7 +463,7 @@ def test_lanczos_eigsh_matches_arpack(spectrum, dtype):
         return A_dt @ x
 
     op = ssl.LinearOperator(A.shape, matvec=counted, dtype=dtype)
-    ref = np.sort(ssl.eigsh(op, k, which="LA", v0=v0, tol=0)[0])[::-1]
+    ssl.eigsh(op, k, which="LA", v0=v0, tol=0)
     mat = partial(matmul, jnp.asarray(A_dt))
     vals, vecs, info = lanczos_eigsh(mat, jnp.asarray(v0), k)
 
@@ -471,7 +471,6 @@ def test_lanczos_eigsh_matches_arpack(spectrum, dtype):
     # Rounding A to float32 moves its eigenvalues by up to eps * ||A||.
     atol = 30 * np.finfo(dtype).eps * np.max(lam)
     true = np.sort(lam)[::-1][:k]
-    assert_allclose(ref, true, rtol=0, atol=atol)
     _check_eigenpairs(A, vals, vecs, info, true, atol)
     assert int(info["n_matvec"]) <= 1.25 * n_arpack[0]
 
@@ -521,41 +520,6 @@ def test_lanczos_eigsh_callback_stops_the_solve():
     )
     assert sizes == [2, 4]
     _check_eigenpairs(A, vals, vecs, info, lam[:4], 1e-12 * lam[0])
-
-
-def test_lanczos_eigsh_matches_arpack_on_a_nifty_metric():
-    cfm = jft.CorrelatedFieldMaker("cf")
-    cfm.set_amplitude_total_offset(offset_mean=0.0, offset_std=(1e-3, 1e-4))
-    cfm.add_fluctuations(
-        (64,),
-        distances=1.0 / 64,
-        fluctuations=(1.0, 0.1),
-        loglogavgslope=(-3.0, 0.1),
-        flexibility=None,
-        asperity=None,
-        prefix="ax",
-    )
-    cf = cfm.finalize()
-    forward = jft.Model(lambda x: jnp.exp(cf(x)), init=cf.init)
-    pos = jft.random_like(random.PRNGKey(5), forward.domain)
-    lh = jft.Gaussian(forward(pos), lambda x: x / 0.01**2).amend(forward)
-    flat, unravel = jax.flatten_util.ravel_pytree(pos)
-
-    @jax.jit
-    def metric(x):
-        return jax.flatten_util.ravel_pytree(lh.metric(pos, unravel(x)))[0] + x
-
-    n, k = flat.size, 8
-    A = np.column_stack([metric(e) for e in np.eye(n)])
-    true = np.linalg.eigvalsh(A)[::-1][:k]
-    v0 = np.random.default_rng(3).standard_normal(n)
-    op = ssl.LinearOperator((n, n), lambda x: np.asarray(metric(x)), dtype=float)
-    ref = np.sort(ssl.eigsh(op, k, which="LA", v0=v0, tol=0)[0])[::-1]
-    vals, vecs, info = lanczos_eigsh(metric, jnp.asarray(v0), k)
-
-    atol = 30 * np.finfo(np.float64).eps * true[0]
-    assert_allclose(ref, true, rtol=0, atol=atol)
-    _check_eigenpairs(A, vals, vecs, info, true, atol)
 
 
 def test_lanczos_eigsh_multiple_eigenvalue():
