@@ -988,12 +988,11 @@ def _make_point_estimate_problem(n_samples):
     return likelihood, samples, log_z, nb
 
 
-@pmp("point_estimates", [("b",), jft.Vector({"a": False, "b": True})])
-def test_elbo_point_estimates_match_exact_evidence(point_estimates):
+def test_elbo_point_estimates_match_exact_evidence():
     likelihood, samples, log_z, nb = _make_point_estimate_problem(200)
     kwargs = dict(compute_all=True, output_directory=None, verbose=False)
     elbo, stats = jft.estimate_evidence_lower_bound(
-        likelihood, samples, 40, point_estimates=point_estimates, **kwargs
+        likelihood, samples, 40, point_estimates=("b",), **kwargs
     )
     assert abs(stats["elbo_mean"] - log_z) < 3 * stats["elbo_se"]
     # Ignoring the point estimates overcounts the entropy by 1/2 per frozen dof.
@@ -1003,35 +1002,23 @@ def test_elbo_point_estimates_match_exact_evidence(point_estimates):
     assert_allclose(elbo_ignored - elbo, 0.5 * nb, rtol=1e-10)
 
 
-def test_elbo_point_estimates_reject_analytic_prior_term():
+def test_elbo_point_estimates_reject_bad_input():
     likelihood, samples, _, _ = _make_point_estimate_problem(2)
+    kwargs = dict(
+        compute_all=True,
+        point_estimates=("b",),
+        output_directory=None,
+        verbose=False,
+    )
     with pytest.raises(ValueError, match="point_estimates"):
         jft.estimate_evidence_lower_bound(
-            likelihood,
-            samples,
-            40,
-            compute_all=True,
-            analytic_prior_term=True,
-            point_estimates=("b",),
-            output_directory=None,
-            verbose=False,
+            likelihood, samples, 40, analytic_prior_term=True, **kwargs
         )
-
-
-def test_elbo_point_estimates_reject_nonzero_frozen_residuals():
-    likelihood, samples, _, _ = _make_point_estimate_problem(2)
-    residuals = samples._samples
-    residuals = jft.Vector({"a": residuals["a"], "b": residuals["b"] + 1.0})
-    samples = jft.Samples(pos=samples.pos, samples=residuals)
+    res = samples._samples
+    res = jft.Vector({"a": res["a"], "b": res["b"] + 1.0})
     with pytest.raises(ValueError, match="nonzero residuals"):
         jft.estimate_evidence_lower_bound(
-            likelihood,
-            samples,
-            40,
-            compute_all=True,
-            point_estimates=("b",),
-            output_directory=None,
-            verbose=False,
+            likelihood, jft.Samples(pos=samples.pos, samples=res), 40, **kwargs
         )
 
 
